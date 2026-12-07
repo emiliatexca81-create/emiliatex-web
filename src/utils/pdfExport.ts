@@ -1,7 +1,7 @@
 import jsPDF from 'jspdf';
 import autoTable, { Color } from 'jspdf-autotable';
 import { TournamentMatch, Academy, TOURNAMENT_CATEGORIES } from '../types';
-import { normalizeCategory, computeAcademyStandings, formatMatchTime } from '../services/storage';
+import { normalizeCategory, computeAcademyStandings, formatMatchTime, isAcademyRegisteredInCategory, isTeamMatch, normalizeTeamName } from '../services/storage';
 import { DEFAULT_EMILIATEX_LOGO_BASE64 } from '../assets/emiliatexDefaultLogo';
 
 export interface PDFExportOptions {
@@ -113,8 +113,26 @@ export function buildCategoryReportData(
 ): CategoryReportData {
   const normCat = normalizeCategory(categoryName);
 
+  const findRegisteredAcademy = (teamId?: string, teamName?: string): Academy | undefined => {
+    const teamNorm = normalizeTeamName(teamName);
+    return (allAcademies || []).find(a =>
+      isTeamMatch(teamId, teamName, a.id, normalizeTeamName(a.name)) ||
+      (teamNorm.length > 0 && normalizeTeamName(a.name) === teamNorm)
+    );
+  };
+
   const catMatches = (allMatches || [])
-    .filter(m => normalizeCategory(m.category as string) === normCat)
+    .filter(m => {
+      if (normalizeCategory(m.category as string) !== normCat) return false;
+      // Exclude stray/mismatched matches where a registered club explicitly does NOT participate in this category
+      if ((allAcademies || []).length > 0) {
+        const regHome = findRegisteredAcademy(m.homeAcademyId, m.homeAcademyName);
+        if (regHome && !isAcademyRegisteredInCategory(regHome, categoryName)) return false;
+        const regAway = findRegisteredAcademy(m.awayAcademyId, m.awayAcademyName);
+        if (regAway && !isAcademyRegisteredInCategory(regAway, categoryName)) return false;
+      }
+      return true;
+    })
     .sort((a, b) => {
       const jA = parseJornadaNum(a.jornada);
       const jB = parseJornadaNum(b.jornada);
@@ -128,31 +146,21 @@ export function buildCategoryReportData(
   const participatingAcademiesMap = new Map<string, Academy>();
 
   (allAcademies || []).forEach(acad => {
-    let belongs = false;
-    if (acad.categories && Array.isArray(acad.categories)) {
-      belongs = acad.categories.some(c => normalizeCategory(c) === normCat);
-    } else if (acad.category) {
-      if (Array.isArray(acad.category)) {
-        belongs = (acad.category as any).some((c: any) => normalizeCategory(c) === normCat);
-      } else {
-        belongs = normalizeCategory(acad.category) === normCat;
-      }
-    }
-
-    if (belongs) {
+    if (isAcademyRegisteredInCategory(acad, categoryName)) {
       participatingAcademiesMap.set(acad.id, acad);
     }
   });
 
   catMatches.forEach(m => {
-    if (m.homeAcademyId && !participatingAcademiesMap.has(m.homeAcademyId)) {
-      const found = (allAcademies || []).find(a => a.id === m.homeAcademyId);
-      if (found) participatingAcademiesMap.set(found.id, found);
-      else {
-        participatingAcademiesMap.set(m.homeAcademyId, {
-          id: m.homeAcademyId,
+    const regHome = findRegisteredAcademy(m.homeAcademyId, m.homeAcademyName);
+    if (!regHome && m.homeAcademyName) {
+      const homeKey = m.homeAcademyId || `ext-${normalizeTeamName(m.homeAcademyName)}`;
+      if (!participatingAcademiesMap.has(homeKey)) {
+        participatingAcademiesMap.set(homeKey, {
+          id: homeKey,
           name: m.homeAcademyName || 'Equipo Local',
           category: categoryName,
+          categories: [categoryName],
           acronym: (m.homeAcademyName || 'LOC').slice(0, 3).toUpperCase(),
           logo: m.homeLogo || '',
           city: '',
@@ -167,14 +175,16 @@ export function buildCategoryReportData(
         });
       }
     }
-    if (m.awayAcademyId && !participatingAcademiesMap.has(m.awayAcademyId)) {
-      const found = (allAcademies || []).find(a => a.id === m.awayAcademyId);
-      if (found) participatingAcademiesMap.set(found.id, found);
-      else {
-        participatingAcademiesMap.set(m.awayAcademyId, {
-          id: m.awayAcademyId,
+
+    const regAway = findRegisteredAcademy(m.awayAcademyId, m.awayAcademyName);
+    if (!regAway && m.awayAcademyName) {
+      const awayKey = m.awayAcademyId || `ext-${normalizeTeamName(m.awayAcademyName)}`;
+      if (!participatingAcademiesMap.has(awayKey)) {
+        participatingAcademiesMap.set(awayKey, {
+          id: awayKey,
           name: m.awayAcademyName || 'Equipo Visitante',
           category: categoryName,
+          categories: [categoryName],
           acronym: (m.awayAcademyName || 'VIS').slice(0, 3).toUpperCase(),
           logo: m.awayLogo || '',
           city: '',

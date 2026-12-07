@@ -112,7 +112,10 @@ import {
   saveTournamentPhoto,
   deleteTournamentPhoto,
   subscribeTournamentPhotos,
-  formatMatchTime
+  formatMatchTime,
+  isAcademyRegisteredInCategory,
+  isTeamMatch,
+  normalizeTeamName
 } from '../services/storage';
 import { useAuth, PRIMARY_ADMIN_EMAIL } from '../services/authContext';
 import { doc, setDoc } from 'firebase/firestore';
@@ -856,8 +859,40 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [adminMatchCategoryFilter, setAdminMatchCategoryFilter] = useState<string>('all');
   const [adminMatchStatusFilter, setAdminMatchStatusFilter] = useState<string>('all');
   const [adminMatchSearch, setAdminMatchSearch] = useState<string>('');
+  const [showOnlyMismatchedMatches, setShowOnlyMismatchedMatches] = useState<boolean>(false);
 
   const availableMatchJornadas = useMemo(() => getAvailableJornadas(matches), [matches]);
+
+  // Detect any match whose category is not enabled in its home or away registered academy
+  const getMatchCategoryIssues = useMemo(() => {
+    return (m: TournamentMatch): string[] => {
+      const cat = m.category || 'Sub-15';
+      const issues: string[] = [];
+      const regHome = academies.find(a =>
+        isTeamMatch(m.homeAcademyId, m.homeAcademyName, a.id, normalizeTeamName(a.name))
+      );
+      if (regHome && !isAcademyRegisteredInCategory(regHome, cat)) {
+        issues.push(`${regHome.name} no tiene ${cat}`);
+      }
+      const regAway = academies.find(a =>
+        isTeamMatch(m.awayAcademyId, m.awayAcademyName, a.id, normalizeTeamName(a.name))
+      );
+      if (regAway && !isAcademyRegisteredInCategory(regAway, cat)) {
+        issues.push(`${regAway.name} no tiene ${cat}`);
+      }
+      return issues;
+    };
+  }, [academies]);
+
+  const mismatchedCategoryMatches = useMemo(() => {
+    return matches.filter(m => getMatchCategoryIssues(m).length > 0);
+  }, [matches, getMatchCategoryIssues]);
+
+  // Academies valid for the currently selected category in the match creation/edit form
+  const academiesForMatchCategory = useMemo(() => {
+    const cat = matchForm.category || 'Sub-15';
+    return academies.filter(a => isAcademyRegisteredInCategory(a, cat));
+  }, [academies, matchForm.category]);
 
   // Auto-select active or current jornada for admin upon load to prevent endless list
   useEffect(() => {
@@ -870,6 +905,9 @@ export const AdminView: React.FC<AdminViewProps> = ({
 
   const adminFilteredMatches = useMemo(() => {
     return matches.filter(m => {
+      if (showOnlyMismatchedMatches) {
+        return getMatchCategoryIssues(m).length > 0;
+      }
       if (adminMatchJornadaFilter !== 'all') {
         const j = getMatchJornada(m);
         if (j !== adminMatchJornadaFilter) return false;
@@ -887,7 +925,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
       }
       return true;
     });
-  }, [matches, adminMatchJornadaFilter, adminMatchCategoryFilter, adminMatchStatusFilter, adminMatchSearch]);
+  }, [matches, adminMatchJornadaFilter, adminMatchCategoryFilter, adminMatchStatusFilter, adminMatchSearch, showOnlyMismatchedMatches, getMatchCategoryIssues]);
 
   // 3. Player Form
   const [playerForm, setPlayerForm] = useState<Partial<Player>>({
@@ -919,7 +957,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
     city: 'Medellín',
     coach: '',
     category: 'Sub-15',
-    categories: ['Sub-13', 'Sub-15'],
+    categories: ['Sub-15'],
     played: 0,
     won: 0,
     drawn: 0,
@@ -1217,7 +1255,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
         city: 'Medellín',
         coach: '',
         category: 'Sub-15',
-        categories: ['Sub-13', 'Sub-15'],
+        categories: ['Sub-15'],
         played: 0,
         won: 0,
         drawn: 0,
@@ -2555,12 +2593,37 @@ export const AdminView: React.FC<AdminViewProps> = ({
 
               {/* Categoría del Torneo (Sub-7, Sub-9, Sub-11, Sub-13, Sub-15) */}
               <div>
-                <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">
-                  Categoría del Partido: <span className="text-amber-400">*</span>
+                <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5 flex items-center justify-between">
+                  <span>Categoría del Partido: <span className="text-amber-400">*</span></span>
+                  <span className="text-[10px] text-amber-300 font-mono">
+                    {academiesForMatchCategory.length} {academiesForMatchCategory.length === 1 ? 'club activo' : 'clubes activos'}
+                  </span>
                 </label>
                 <select
                   value={matchForm.category || 'Sub-15'}
-                  onChange={e => setMatchForm({ ...matchForm, category: e.target.value as TournamentCategory })}
+                  onChange={e => {
+                    const nextCat = e.target.value as TournamentCategory;
+                    const validClubs = academies.filter(a => isAcademyRegisteredInCategory(a, nextCat));
+                    setMatchForm(prev => {
+                      const next = { ...prev, category: nextCat };
+                      if (!editingMatchId && validClubs.length > 0) {
+                        const homeValid = validClubs.some(a => a.id === prev.homeAcademyId);
+                        const awayValid = validClubs.some(a => a.id === prev.awayAcademyId);
+                        if (!homeValid) {
+                          next.homeAcademyId = validClubs[0].id;
+                          next.homeAcademyName = validClubs[0].name;
+                          next.homeLogo = validClubs[0].logo;
+                        }
+                        if (!awayValid) {
+                          const fallbackAway = validClubs.find(a => a.id !== next.homeAcademyId) || validClubs[0];
+                          next.awayAcademyId = fallbackAway.id;
+                          next.awayAcademyName = fallbackAway.name;
+                          next.awayLogo = fallbackAway.logo;
+                        }
+                      }
+                      return next;
+                    });
+                  }}
                   className="w-full px-4 py-3 rounded-2xl neu-pressed text-amber-300 font-bold text-xs sm:text-sm border border-[#D4AF37]/50 focus:border-[#D4AF37] focus:outline-none transition-all"
                 >
                   {TOURNAMENT_CATEGORIES.map(cat => (
@@ -2635,7 +2698,9 @@ export const AdminView: React.FC<AdminViewProps> = ({
               </div>
 
               <div className="space-y-2">
-                <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">Equipo Local:</label>
+                <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">
+                  Equipo Local ({matchForm.category || 'Sub-15'}):
+                </label>
                 <select
                   value={matchForm.homeAcademyId}
                   onChange={e => {
@@ -2649,10 +2714,30 @@ export const AdminView: React.FC<AdminViewProps> = ({
                   }}
                   className="w-full px-4 py-3 rounded-2xl neu-pressed text-white text-xs sm:text-sm font-medium border border-white/10 focus:border-[#D4AF37] focus:outline-none transition-all"
                 >
-                  {academies.map(a => (
+                  {(academiesForMatchCategory.length > 0 ? academiesForMatchCategory : academies).map(a => (
                     <option key={a.id} value={a.id} className="bg-[#12141f]">{a.name} ({a.city})</option>
                   ))}
+                  {matchForm.homeAcademyId &&
+                    academiesForMatchCategory.length > 0 &&
+                    !academiesForMatchCategory.some(a => a.id === matchForm.homeAcademyId) && (
+                    <optgroup label={`⚠️ No inscrita en ${matchForm.category || 'Sub-15'}`} className="bg-[#12141f] text-rose-300">
+                      {academies
+                        .filter(a => a.id === matchForm.homeAcademyId)
+                        .map(a => (
+                          <option key={a.id} value={a.id} className="bg-[#12141f] text-rose-300">
+                            ⚠️ {a.name} (Sin {matchForm.category || 'Sub-15'})
+                          </option>
+                        ))}
+                    </optgroup>
+                  )}
                 </select>
+                {matchForm.homeAcademyId &&
+                  academiesForMatchCategory.length > 0 &&
+                  !academiesForMatchCategory.some(a => a.id === matchForm.homeAcademyId) && (
+                  <p className="text-[11px] text-rose-400 font-bold">
+                    ⚠️ Esta academia no tiene habilitada la categoría {matchForm.category || 'Sub-15'}. Cambia la categoría del partido o elige un club inscrito.
+                  </p>
+                )}
                 <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl neu-card border border-white/5">
                   <div className="flex items-center gap-2.5 min-w-0">
                     <img src={matchForm.homeLogo || 'https://images.unsplash.com/photo-1579952363873-27f3bade9f55?w=100'} alt="Escudo Local" className="w-8 h-8 rounded-lg object-contain bg-black/50 p-1 border border-white/10 shrink-0" />
@@ -2673,7 +2758,9 @@ export const AdminView: React.FC<AdminViewProps> = ({
               </div>
 
               <div className="space-y-2">
-                <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">Equipo Visitante:</label>
+                <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">
+                  Equipo Visitante ({matchForm.category || 'Sub-15'}):
+                </label>
                 <select
                   value={matchForm.awayAcademyId}
                   onChange={e => {
@@ -2687,10 +2774,30 @@ export const AdminView: React.FC<AdminViewProps> = ({
                   }}
                   className="w-full px-4 py-3 rounded-2xl neu-pressed text-white text-xs sm:text-sm font-medium border border-white/10 focus:border-[#D4AF37] focus:outline-none transition-all"
                 >
-                  {academies.map(a => (
+                  {(academiesForMatchCategory.length > 0 ? academiesForMatchCategory : academies).map(a => (
                     <option key={a.id} value={a.id} className="bg-[#12141f]">{a.name} ({a.city})</option>
                   ))}
+                  {matchForm.awayAcademyId &&
+                    academiesForMatchCategory.length > 0 &&
+                    !academiesForMatchCategory.some(a => a.id === matchForm.awayAcademyId) && (
+                    <optgroup label={`⚠️ No inscrita en ${matchForm.category || 'Sub-15'}`} className="bg-[#12141f] text-rose-300">
+                      {academies
+                        .filter(a => a.id === matchForm.awayAcademyId)
+                        .map(a => (
+                          <option key={a.id} value={a.id} className="bg-[#12141f] text-rose-300">
+                            ⚠️ {a.name} (Sin {matchForm.category || 'Sub-15'})
+                          </option>
+                        ))}
+                    </optgroup>
+                  )}
                 </select>
+                {matchForm.awayAcademyId &&
+                  academiesForMatchCategory.length > 0 &&
+                  !academiesForMatchCategory.some(a => a.id === matchForm.awayAcademyId) && (
+                  <p className="text-[11px] text-rose-400 font-bold">
+                    ⚠️ Esta academia no tiene habilitada la categoría {matchForm.category || 'Sub-15'}. Cambia la categoría del partido o elige un club inscrito.
+                  </p>
+                )}
                 <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl neu-card border border-white/5">
                   <div className="flex items-center gap-2.5 min-w-0">
                     <img src={matchForm.awayLogo || 'https://images.unsplash.com/photo-1579952363873-27f3bade9f55?w=100'} alt="Escudo Visitante" className="w-8 h-8 rounded-lg object-contain bg-black/50 p-1 border border-white/10 shrink-0" />
@@ -3042,6 +3149,28 @@ export const AdminView: React.FC<AdminViewProps> = ({
               </div>
             )}
 
+            {mismatchedCategoryMatches.length > 0 && (
+              <div className="p-3.5 sm:p-4 rounded-2xl bg-rose-500/10 border border-rose-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start sm:items-center gap-2.5 text-xs text-rose-200">
+                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5 sm:mt-0" />
+                  <span>
+                    Se detectaron <strong>{mismatchedCategoryMatches.length}</strong> partido(s) asignados a una categoría en la que una de las academias no participa. Ya fueron excluidos de las tablas y planillas de cruce, pero puedes revisarlos o corregir su categoría aquí:
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowOnlyMismatchedMatches(prev => !prev)}
+                  className={`px-3.5 py-2 rounded-xl text-xs font-bold shrink-0 transition-all cursor-pointer ${
+                    showOnlyMismatchedMatches
+                      ? 'neu-btn-gold text-black font-black'
+                      : 'bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border border-rose-400/40'
+                  }`}
+                >
+                  {showOnlyMismatchedMatches ? 'Mostrar Todos los Filtros' : `Revisar Partidos (${mismatchedCategoryMatches.length})`}
+                </button>
+              </div>
+            )}
+
             {matches.length === 0 ? (
               <div className="p-8 text-center neu-pressed rounded-2xl border border-white/5 space-y-2">
                 <Trophy className="w-10 h-10 text-slate-500 mx-auto" />
@@ -3059,6 +3188,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    setShowOnlyMismatchedMatches(false);
                     setAdminMatchJornadaFilter('all');
                     setAdminMatchCategoryFilter('all');
                     setAdminMatchStatusFilter('all');
@@ -3071,8 +3201,12 @@ export const AdminView: React.FC<AdminViewProps> = ({
               </div>
             ) : (
               <div className="space-y-3">
-              {adminFilteredMatches.map(m => (
-                <div key={m.id} className="p-4 sm:p-5 rounded-2xl neu-pressed flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border border-white/5 hover:border-[#D4AF37]/30 transition-all">
+              {adminFilteredMatches.map(m => {
+                const categoryIssues = getMatchCategoryIssues(m);
+                return (
+                <div key={m.id} className={`p-4 sm:p-5 rounded-2xl neu-pressed flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border transition-all ${
+                  categoryIssues.length > 0 ? 'border-rose-500/40 bg-rose-500/5' : 'border-white/5 hover:border-[#D4AF37]/30'
+                }`}>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2 mb-1.5 flex-wrap">
                       <span className="px-2.5 py-0.5 rounded-full bg-amber-400 text-black text-[10px] font-black uppercase tracking-wider font-mono">
@@ -3084,6 +3218,11 @@ export const AdminView: React.FC<AdminViewProps> = ({
                       <span className="px-2.5 py-0.5 rounded-full neu-pressed text-blue-300 text-[10px] font-semibold">
                         {m.stage || 'Fase de Grupos'}
                       </span>
+                      {categoryIssues.map((issue, idx) => (
+                        <span key={idx} className="px-2.5 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/40 text-[10px] font-bold">
+                          ⚠️ {issue}
+                        </span>
+                      ))}
                       <span className="text-[10px] font-bold text-slate-400 uppercase font-mono">
                         {m.phase} • {m.date} • {formatMatchTime(m.time)}
                       </span>
@@ -3156,7 +3295,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
                     </button>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
             )}
           </div>

@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { 
   FileText, 
   Download, 
@@ -52,6 +52,15 @@ export const ExportPdfModal: React.FC<ExportPdfModalProps> = ({
   const [generationResult, setGenerationResult] = useState<PDFExportResult | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'config' | 'preview'>('config');
+
+  useEffect(() => {
+    if (isOpen) {
+      setSelectedCategory(defaultCategory || 'all');
+      setGenerationResult(null);
+      setViewMode('config');
+      setErrorMessage(null);
+    }
+  }, [isOpen, defaultCategory]);
 
   // Available categories that have academies or matches
   const availableCategories = useMemo(() => {

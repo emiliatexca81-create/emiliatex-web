@@ -518,32 +518,53 @@ export function isTeamMatch(
   return normalizeTeamName(matchTeamName) === acadNormName;
 }
 
+export function isAcademyRegisteredInCategory(acad: Academy, category?: string): boolean {
+  if (!category || category === 'all') return true;
+  const targetNorm = normalizeCategory(category);
+  if (!targetNorm) return true;
+
+  if (Array.isArray(acad.categories) && acad.categories.length > 0) {
+    return acad.categories.some(c => normalizeCategory(c) === targetNorm);
+  }
+  if (acad.category) {
+    if (Array.isArray(acad.category)) {
+      return (acad.category as any).some((c: any) => normalizeCategory(c) === targetNorm);
+    }
+    return normalizeCategory(acad.category) === targetNorm;
+  }
+  return normalizeCategory('Sub-15') === targetNorm;
+}
+
 /**
  * Computes official standings (PJ, PG, PE, PP, GF, GC, DG, PTS) dynamically
  * from finished and live tournament matches with strict category isolation.
  *
  * CRITICAL AUDIT RULE:
- * If a category is specified (e.g., 'Sub-15'), stats are EXCLUSIVELY computed
- * from matches belonging to that category. If a team has 0 finished matches in
- * that category, its stats in that category MUST BE ZERO (0 PJ, 0 PTS).
- * It will NEVER inherit or mix stats from other categories or fallback values.
+ * If a category is specified (e.g., 'Sub-15'), ONLY academies registered in that
+ * category appear in its standings, and stats are EXCLUSIVELY computed from matches
+ * belonging to that category. A registered academy that does NOT have that category
+ * enabled will NEVER be pulled into its standings table.
  */
 export function computeAcademyStandings(
   academies: Academy[],
   matches: TournamentMatch[],
   category?: string
 ): ComputedStandingsAcademy[] {
-  // 1. Build a unified registry of clubs: registered academies + any teams present in matches
+  // 1. Build a unified registry of clubs: registered academies + truly unregistered teams present in matches
   const academyMap = new Map<string, Academy>();
+  const registeredAcademyIds = new Set<string>();
+  const registeredAcademyNormNames = new Set<string>();
 
   // Add registered academies
   for (const acad of academies) {
     if (acad && acad.name) {
       academyMap.set(acad.id, acad);
+      registeredAcademyIds.add(acad.id);
+      registeredAcademyNormNames.add(normalizeTeamName(acad.name));
     }
   }
 
-  // Discover and add any teams referenced in matches that might not be in the initial academy list
+  // Discover and add any external/unregistered teams referenced in matches
   for (const m of matches) {
     if (m.homeAcademyName) {
       const homeNorm = normalizeTeamName(m.homeAcademyName);
@@ -606,26 +627,32 @@ export function computeAcademyStandings(
   const isSpecificCategory = Boolean(category && category !== 'all');
   const targetCategoryNorm = isSpecificCategory ? normalizeCategory(category) : '';
 
-  // 2. Filter academies by category if requested
+  const findRegisteredAcademy = (teamId?: string, teamName?: string): Academy | undefined => {
+    const teamNorm = normalizeTeamName(teamName);
+    return academies.find(a => isTeamMatch(teamId, teamName, a.id, normalizeTeamName(a.name)) || (teamNorm && normalizeTeamName(a.name) === teamNorm));
+  };
+
+  // 2. Filter academies strictly by category registration
   const matchingAcademies = allAcademies.filter(acad => {
     if (!isSpecificCategory) return true;
 
-    // Check registered categories
-    const acadCats = (acad.categories && acad.categories.length > 0)
-      ? acad.categories
-      : [acad.category || 'Sub-15'];
-    const isRegisteredInCat = acadCats.some(c => normalizeCategory(c) === targetCategoryNorm);
+    const isKnownRegistered =
+      registeredAcademyIds.has(acad.id) ||
+      registeredAcademyNormNames.has(normalizeTeamName(acad.name));
 
-    // Or check if it has any match scheduled/played in this category
+    if (isKnownRegistered) {
+      // Registered academies MUST explicitly have this category enabled
+      return isAcademyRegisteredInCategory(acad, category);
+    }
+
+    // Only unregistered synthetic clubs discovered from matches are checked by match category
     const acadNorm = normalizeTeamName(acad.name);
-    const hasMatchInCat = matches.some(m => {
+    return matches.some(m => {
       const mCatNorm = normalizeCategory(m.category || 'Sub-15');
       if (mCatNorm !== targetCategoryNorm) return false;
       return isTeamMatch(m.homeAcademyId, m.homeAcademyName, acad.id, acadNorm) ||
              isTeamMatch(m.awayAcademyId, m.awayAcademyName, acad.id, acadNorm);
     });
-
-    return isRegisteredInCat || hasMatchInCat;
   });
 
   // 3. Identify all valid finished / live matches strictly for this scope
@@ -634,6 +661,17 @@ export function computeAcademyStandings(
       const mCatNorm = normalizeCategory(m.category || 'Sub-15');
       if (mCatNorm !== targetCategoryNorm) {
         return false;
+      }
+      // If a team in the match is a registered academy that does NOT have this category enabled, exclude the stray match
+      if (academies.length > 0) {
+        const regHome = findRegisteredAcademy(m.homeAcademyId, m.homeAcademyName);
+        if (regHome && !isAcademyRegisteredInCategory(regHome, category)) {
+          return false;
+        }
+        const regAway = findRegisteredAcademy(m.awayAcademyId, m.awayAcademyName);
+        if (regAway && !isAcademyRegisteredInCategory(regAway, category)) {
+          return false;
+        }
       }
     }
     const status = String(m.status || '').toLowerCase().trim();
