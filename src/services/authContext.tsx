@@ -80,14 +80,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         // Any user registered and authenticated in Firebase Authentication for this project is an administrator
         setIsAdmin(true);
 
-        // Sync admin document in Firestore
+        // Sync admin document in Firestore once per browser session
         try {
-          const adminDocRef = doc(db, 'admins', user.uid);
-          await setDoc(adminDocRef, {
-            email: user.email,
-            role: 'admin',
-            lastLogin: new Date().toISOString(),
-          }, { merge: true });
+          const syncFlag = `emiliatex_admin_synced_${user.uid}`;
+          if (typeof sessionStorage === 'undefined' || sessionStorage.getItem(syncFlag) !== 'true') {
+            const adminDocRef = doc(db, 'admins', user.uid);
+            await setDoc(adminDocRef, {
+              email: user.email,
+              role: 'admin',
+              lastLogin: new Date().toISOString(),
+            }, { merge: true });
+            if (typeof sessionStorage !== 'undefined') {
+              sessionStorage.setItem(syncFlag, 'true');
+            }
+          }
         } catch (err) {
           console.warn('Could not sync admin document in Firestore:', err);
         }

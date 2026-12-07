@@ -554,11 +554,22 @@ export const AdminView: React.FC<AdminViewProps> = ({
     }
   };
 
-  const handleSaveLineupsFromModal = (updatedMatch: TournamentMatch) => {
-    saveMatch(updatedMatch);
-    setLineupModalMatch(null);
-    onRefresh();
-    showToast('¡Alineaciones e incidencias del partido guardadas con éxito!', 'success');
+  const handleSaveLineupsFromModal = async (updatedMatch: TournamentMatch) => {
+    try {
+      await saveMatch(updatedMatch);
+      setLineupModalMatch(null);
+      onRefresh();
+      showToast('¡Alineaciones e incidencias del partido guardadas con éxito!', 'success');
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      const isQuota = msg.includes('Quota') || msg.includes('RESOURCE_EXHAUSTED');
+      showToast(
+        isQuota
+          ? 'No se pudieron guardar las alineaciones: se alcanzó el límite diario gratuito de Firestore.'
+          : 'Error al guardar alineaciones: ' + (err?.message || 'Error de conexión'),
+        'error'
+      );
+    }
   };
 
   const handleTournamentPhotoFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1143,19 +1154,39 @@ export const AdminView: React.FC<AdminViewProps> = ({
       referee: matchForm.referee?.trim() || ''
     };
 
-    const updatedMatches = await saveMatch(match);
-    
-    // Automatically recalculate and sync tournament standings AND quiniela points!
+    let updatedMatches: TournamentMatch[];
     try {
-      const res = await recalculateAllStandingsAndQuinielas(updatedMatches, academies);
-      setQuinielas(res.updatedQuinielas);
-    } catch (calcErr) {
-      console.warn('Error al recalcular posiciones y quinielas tras guardar partido:', calcErr);
+      updatedMatches = await saveMatch(match);
+    } catch (saveErr: any) {
+      const msg = String(saveErr?.message || '');
+      const isQuota = msg.includes('Quota') || msg.includes('RESOURCE_EXHAUSTED');
+      showToast(
+        isQuota
+          ? 'No se pudo guardar: se alcanzó el límite diario gratuito de Firestore. Intenta de nuevo tras el reinicio diario o amplía el plan.'
+          : 'Error al guardar el partido en Firestore: ' + (saveErr?.message || 'Error de conexión'),
+        'error'
+      );
+      return;
+    }
+
+    // Recalculate standings and quinielas ONLY when a match is finished or an existing match was edited
+    if (match.status === 'finished' || Boolean(editingMatchId)) {
+      try {
+        const res = await recalculateAllStandingsAndQuinielas(updatedMatches, academies);
+        setQuinielas(res.updatedQuinielas);
+      } catch (calcErr) {
+        console.warn('Error al recalcular posiciones y quinielas tras guardar partido:', calcErr);
+      }
     }
 
     setEditingMatchId(null);
     onRefresh();
-    showToast('¡Partido guardado y puntos sumados a la Tabla de Posiciones por Categoría y a la Quiniela con éxito!', 'success');
+    showToast(
+      match.status === 'finished'
+        ? '¡Partido guardado y puntos sumados a la Tabla de Posiciones por Categoría y a la Quiniela con éxito!'
+        : '¡Partido creado y publicado con éxito!',
+      'success'
+    );
   };
 
   const handleSavePlayer = async (e: React.FormEvent) => {

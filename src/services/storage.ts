@@ -6,9 +6,12 @@ import {
   setDoc, 
   deleteDoc, 
   updateDoc, 
-  onSnapshot 
+  onSnapshot,
+  query,
+  limit,
+  Query
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { db, auth, handleFirestoreError, OperationType } from './firebase';
 import { Product, TournamentMatch, Player, Academy, OrderQuotation, AppSettings, OrderStatus, QuinielaEntry, MatchPredictionScore, TournamentCategory, ClientWorkItem, TOURNAMENT_CATEGORIES, TournamentPhoto } from '../types';
 import { 
   initialProducts, 
@@ -64,24 +67,114 @@ const HEAVY_CACHE_KEYS: string[] = [
 
 // Strip large inline base64 data:image blobs (> 4KB) ONLY from the localStorage backup copy
 // (full objects remain intact in memoryCache and Firestore).
-function stripHeavyDataUrlsForCache(value: unknown): unknown {
+function stripHeavyDataUrlsForCache(value: unknown, state?: { stripped: boolean }): unknown {
   if (typeof value === 'string') {
     if (value.startsWith('data:') && value.length > 4096) {
+      if (state) state.stripped = true;
       return '';
     }
     return value;
   }
   if (Array.isArray(value)) {
-    return value.map(stripHeavyDataUrlsForCache);
+    return value.map(item => stripHeavyDataUrlsForCache(item, state));
   }
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
-      out[k] = stripHeavyDataUrlsForCache(v);
+      out[k] = stripHeavyDataUrlsForCache(v, state);
     }
     return out;
   }
   return value;
+}
+
+const CACHE_TS_KEY = 'emiliatex_cache_ts_v1';
+const CACHE_TTL_MS: Record<string, number> = {
+  [KEYS.PRODUCTS]: 15 * 60 * 1000,
+  [KEYS.ACADEMIES]: 15 * 60 * 1000,
+  [KEYS.PLAYERS]: 15 * 60 * 1000,
+  [KEYS.CLIENT_WORKS]: 15 * 60 * 1000,
+  [KEYS.TOURNAMENT_PHOTOS]: 5 * 60 * 1000,
+  [KEYS.QUINIELAS]: 5 * 60 * 1000,
+};
+
+interface CacheMetaEntry {
+  ts: number;
+  stripped?: boolean;
+}
+
+const memoryCacheMeta = new Map<string, CacheMetaEntry>();
+const collectionSubscribers = new Map<string, Set<(data: any) => void>>();
+const inFlightFetches = new Map<string, Promise<any>>();
+const activeSnapshots = new Map<string, { unsub: () => void; refCount: number }>();
+
+function readPersistedCacheMeta(): Record<string, CacheMetaEntry> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(CACHE_TS_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, CacheMetaEntry>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function markCacheFresh(key: string, stripped: boolean = false): void {
+  const entry: CacheMetaEntry = { ts: Date.now(), stripped };
+  memoryCacheMeta.set(key, entry);
+  if (typeof window === 'undefined') return;
+  try {
+    const all = readPersistedCacheMeta();
+    all[key] = entry;
+    localStorage.setItem(CACHE_TS_KEY, JSON.stringify(all));
+  } catch {
+    // Non-fatal
+  }
+}
+
+function isCacheFresh(key: string, ttlMs: number): boolean {
+  const memMeta = memoryCacheMeta.get(key);
+  if (memMeta && memoryCache.has(key)) {
+    return Date.now() - memMeta.ts < ttlMs;
+  }
+  if (typeof window === 'undefined') return false;
+  try {
+    const persisted = readPersistedCacheMeta()[key];
+    if (!persisted || persisted.stripped) return false;
+    if (localStorage.getItem(key) === null) return false;
+    return Date.now() - persisted.ts < ttlMs;
+  } catch {
+    return false;
+  }
+}
+
+function notifyCollectionSubscribers<T>(key: string, data: T): void {
+  const subs = collectionSubscribers.get(key);
+  if (!subs || subs.size === 0) return;
+  subs.forEach(cb => {
+    try {
+      cb(data);
+    } catch (err) {
+      console.warn(`Subscriber callback notice for ${key}:`, err);
+    }
+  });
+}
+
+function registerCollectionSubscriber<T>(key: string, callback: (data: T) => void): () => void {
+  let subs = collectionSubscribers.get(key);
+  if (!subs) {
+    subs = new Set();
+    collectionSubscribers.set(key, subs);
+  }
+  subs.add(callback);
+  return () => {
+    const currentSubs = collectionSubscribers.get(key);
+    if (currentSubs) {
+      currentSubs.delete(callback);
+      if (currentSubs.size === 0) {
+        collectionSubscribers.delete(key);
+      }
+    }
+  };
 }
 
 function evictHeavyCaches(exceptKey?: string): void {
@@ -130,19 +223,20 @@ function getItem<T>(key: string, fallback: T): T {
   }
 }
 
-function setItem<T>(key: string, value: T, notify: boolean = true): void {
+function setItem<T>(key: string, value: T, notify: boolean = true): boolean {
   const prevInMemory = memoryCache.get(key);
   memoryCache.set(key, value);
+  const stripState = { stripped: false };
 
-  if (typeof window === 'undefined') return;
+  if (typeof window === 'undefined') return false;
 
   try {
-    const cacheSafeValue = stripHeavyDataUrlsForCache(value);
+    const cacheSafeValue = stripHeavyDataUrlsForCache(value, stripState);
     const serialized = JSON.stringify(cacheSafeValue);
     const existing = localStorage.getItem(key);
 
     if (existing === serialized && prevInMemory !== undefined) {
-      return;
+      return stripState.stripped;
     }
 
     try {
@@ -170,6 +264,7 @@ function setItem<T>(key: string, value: T, notify: boolean = true): void {
   } catch (err) {
     console.warn(`Cache sync notice for ${key}:`, err);
   }
+  return stripState.stripped;
 }
 
 // Track IDs that have been explicitly deleted so fallback data never resurrects them
@@ -264,6 +359,12 @@ export function getProducts(): Product[] {
 }
 
 export async function saveProduct(product: Product): Promise<Product[]> {
+  try {
+    await setDoc(doc(db, 'products', product.id), cleanFirestoreData(product));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `products/${product.id}`);
+  }
+
   const current = getProducts();
   const existsIndex = current.findIndex(p => p.id === product.id);
   let updated: Product[];
@@ -273,27 +374,25 @@ export async function saveProduct(product: Product): Promise<Product[]> {
   } else {
     updated = [product, ...current];
   }
-  setItem(KEYS.PRODUCTS, updated);
-
-  try {
-    await setDoc(doc(db, 'products', product.id), cleanFirestoreData(product));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `products/${product.id}`);
-  }
+  const stripped = setItem(KEYS.PRODUCTS, updated);
+  markCacheFresh(KEYS.PRODUCTS, stripped);
+  notifyCollectionSubscribers(KEYS.PRODUCTS, updated);
 
   return updated;
 }
 
 export async function deleteProduct(id: string): Promise<Product[]> {
-  const current = getProducts();
-  const updated = current.filter(p => p.id !== id);
-  setItem(KEYS.PRODUCTS, updated);
-
   try {
     await deleteDoc(doc(db, 'products', id));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `products/${id}`);
   }
+
+  const current = getProducts();
+  const updated = current.filter(p => p.id !== id);
+  const stripped = setItem(KEYS.PRODUCTS, updated);
+  markCacheFresh(KEYS.PRODUCTS, stripped);
+  notifyCollectionSubscribers(KEYS.PRODUCTS, updated);
 
   return updated;
 }
@@ -364,6 +463,13 @@ export function getMatches(): TournamentMatch[] {
 }
 
 export async function saveMatch(match: TournamentMatch): Promise<TournamentMatch[]> {
+  // Write to Firestore FIRST so a quota/permission error never leaves phantom matches in localStorage
+  try {
+    await setDoc(doc(db, 'matches', match.id), cleanFirestoreData(match));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `matches/${match.id}`);
+  }
+
   const current = getMatches();
   const existsIndex = current.findIndex(m => m.id === match.id);
   let updated: TournamentMatch[];
@@ -384,30 +490,18 @@ export async function saveMatch(match: TournamentMatch): Promise<TournamentMatch
     setRawFlag(KEYS.INITIALIZED_MATCHES, 'true');
   }
   setItem(KEYS.MATCHES, updated);
-
-  try {
-    await setDoc(doc(db, 'matches', match.id), cleanFirestoreData(match));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `matches/${match.id}`);
-  }
-
-  // Automatically recalculate and sync all quiniela participants and tournament standings when a match is saved
-  try {
-    recalculateAllQuinielas(updated).catch(err => {
-      console.warn('Auto recalculate quinielas error:', err);
-    });
-    const currentAcademies = getAcademies();
-    syncAcademyStandingsToStorage(currentAcademies, updated).catch(err => {
-      console.warn('Auto sync academy standings error:', err);
-    });
-  } catch (err) {
-    // non-blocking
-  }
+  notifyCollectionSubscribers(KEYS.MATCHES, updated);
 
   return updated;
 }
 
 export async function deleteMatch(id: string): Promise<TournamentMatch[]> {
+  try {
+    await deleteDoc(doc(db, 'matches', id));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `matches/${id}`);
+  }
+
   // Permanently record as deleted
   markMatchAsDeleted(id);
   if (typeof window !== 'undefined') {
@@ -417,19 +511,14 @@ export async function deleteMatch(id: string): Promise<TournamentMatch[]> {
   const current = getMatches();
   const updated = current.filter(p => p.id !== id);
   setItem(KEYS.MATCHES, updated);
-
-  try {
-    await deleteDoc(doc(db, 'matches', id));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, `matches/${id}`);
-  }
+  notifyCollectionSubscribers(KEYS.MATCHES, updated);
 
   // Purge all predictions referencing this deleted match across all participants and drafts
   try {
     purgeMatchPredictionsFromAll(id, updated).catch(err => {
       console.warn('Error auto-purging predictions for deleted match:', err);
     });
-  } catch (err) {
+  } catch {
     // non-blocking
   }
 
@@ -481,6 +570,12 @@ export function getPlayers(): Player[] {
 }
 
 export async function savePlayer(player: Player): Promise<Player[]> {
+  try {
+    await setDoc(doc(db, 'players', player.id), cleanFirestoreData(player));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `players/${player.id}`);
+  }
+
   const current = getPlayers();
   const existsIndex = current.findIndex(p => p.id === player.id);
   let updated: Player[];
@@ -490,27 +585,25 @@ export async function savePlayer(player: Player): Promise<Player[]> {
   } else {
     updated = [player, ...current];
   }
-  setItem(KEYS.PLAYERS, updated);
-
-  try {
-    await setDoc(doc(db, 'players', player.id), cleanFirestoreData(player));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `players/${player.id}`);
-  }
+  const stripped = setItem(KEYS.PLAYERS, updated);
+  markCacheFresh(KEYS.PLAYERS, stripped);
+  notifyCollectionSubscribers(KEYS.PLAYERS, updated);
 
   return updated;
 }
 
 export async function deletePlayer(id: string): Promise<Player[]> {
-  const current = getPlayers();
-  const updated = current.filter(p => p.id !== id);
-  setItem(KEYS.PLAYERS, updated);
-
   try {
     await deleteDoc(doc(db, 'players', id));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `players/${id}`);
   }
+
+  const current = getPlayers();
+  const updated = current.filter(p => p.id !== id);
+  const stripped = setItem(KEYS.PLAYERS, updated);
+  markCacheFresh(KEYS.PLAYERS, stripped);
+  notifyCollectionSubscribers(KEYS.PLAYERS, updated);
 
   return updated;
 }
@@ -522,6 +615,13 @@ export function getAcademies(): Academy[] {
 }
 
 export async function saveAcademy(academy: Academy): Promise<Academy[]> {
+  try {
+    const cleanData = cleanFirestoreData(academy);
+    await setDoc(doc(db, 'academies', academy.id), cleanData);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `academies/${academy.id}`);
+  }
+
   const current = getAcademies();
   const existsIndex = current.findIndex(a => a.id === academy.id);
   let updated: Academy[];
@@ -531,28 +631,25 @@ export async function saveAcademy(academy: Academy): Promise<Academy[]> {
   } else {
     updated = [...current, academy];
   }
-  setItem(KEYS.ACADEMIES, updated);
-
-  try {
-    const cleanData = cleanFirestoreData(academy);
-    await setDoc(doc(db, 'academies', academy.id), cleanData);
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `academies/${academy.id}`);
-  }
+  const stripped = setItem(KEYS.ACADEMIES, updated);
+  markCacheFresh(KEYS.ACADEMIES, stripped);
+  notifyCollectionSubscribers(KEYS.ACADEMIES, updated);
 
   return updated;
 }
 
 export async function deleteAcademy(id: string): Promise<Academy[]> {
-  const current = getAcademies();
-  const updated = current.filter(a => a.id !== id);
-  setItem(KEYS.ACADEMIES, updated);
-
   try {
     await deleteDoc(doc(db, 'academies', id));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `academies/${id}`);
   }
+
+  const current = getAcademies();
+  const updated = current.filter(a => a.id !== id);
+  const stripped = setItem(KEYS.ACADEMIES, updated);
+  markCacheFresh(KEYS.ACADEMIES, stripped);
+  notifyCollectionSubscribers(KEYS.ACADEMIES, updated);
 
   return updated;
 }
@@ -933,13 +1030,48 @@ export async function syncAcademyStandingsToStorage(
     };
   });
 
-  setItem(KEYS.ACADEMIES, updated);
+  const prevMap = new Map<string, Academy>();
+  academies.forEach(a => prevMap.set(a.id, a));
 
+  const changedAcademies: Academy[] = [];
   for (const acad of updated) {
-    try {
-      await setDoc(doc(db, 'academies', acad.id), cleanFirestoreData(acad));
-    } catch (err) {
-      console.warn(`Error updating academy ${acad.id} standings in Firestore:`, err);
+    const prev = prevMap.get(acad.id);
+    const statsUnchanged =
+      prev &&
+      (prev.played || 0) === acad.played &&
+      (prev.won || 0) === acad.won &&
+      (prev.drawn || 0) === acad.drawn &&
+      (prev.lost || 0) === acad.lost &&
+      (prev.goalsFor || 0) === acad.goalsFor &&
+      (prev.goalsAgainst || 0) === acad.goalsAgainst &&
+      (prev.points || 0) === acad.points &&
+      JSON.stringify(prev.categoryStats || {}) === JSON.stringify(acad.categoryStats || {});
+    if (!statsUnchanged) {
+      changedAcademies.push(acad);
+    }
+  }
+
+  const stripped = setItem(KEYS.ACADEMIES, updated);
+  markCacheFresh(KEYS.ACADEMIES, stripped);
+  notifyCollectionSubscribers(KEYS.ACADEMIES, updated);
+
+  // Only authenticated admins may update academies in Firestore, and only write academies whose stats changed
+  if (auth.currentUser && changedAcademies.length > 0) {
+    for (const acad of changedAcademies) {
+      try {
+        await updateDoc(doc(db, 'academies', acad.id), cleanFirestoreData({
+          played: acad.played,
+          won: acad.won,
+          drawn: acad.drawn,
+          lost: acad.lost,
+          goalsFor: acad.goalsFor,
+          goalsAgainst: acad.goalsAgainst,
+          points: acad.points,
+          categoryStats: acad.categoryStats,
+        }));
+      } catch (err) {
+        console.warn(`Error updating academy ${acad.id} standings in Firestore:`, err);
+      }
     }
   }
 
@@ -1091,59 +1223,62 @@ export function resetSampleData(): void {
   setItem(KEYS.SETTINGS, initialSettings);
 }
 
-// Seed initial data to Firestore if collection is empty AND never seeded before
+// Seed initial data to Firestore ONLY when manually requested and collection is empty (bounded with limit(1))
 export async function seedInitialFirestoreData(): Promise<void> {
-  // If the user or app already initialized matches, do NOT auto-seed dummy matches!
-  const matchesInitialized = typeof window !== 'undefined' && localStorage.getItem(KEYS.INITIALIZED_MATCHES) === 'true';
+  if (!auth.currentUser) return;
 
   try {
-    const prodSnap = await getDocs(collection(db, 'products'));
-    if (prodSnap.empty && !localStorage.getItem(KEYS.INITIALIZED_PRODUCTS)) {
-      console.log('Seeding initial products to Firestore...');
-      for (const prod of initialProducts) {
-        await setDoc(doc(db, 'products', prod.id), cleanFirestoreData(prod));
+    if (localStorage.getItem(KEYS.INITIALIZED_PRODUCTS) !== 'true') {
+      const prodSnap = await getDocs(query(collection(db, 'products'), limit(1)));
+      if (prodSnap.empty) {
+        for (const prod of initialProducts) {
+          await setDoc(doc(db, 'products', prod.id), cleanFirestoreData(prod));
+        }
       }
       setRawFlag(KEYS.INITIALIZED_PRODUCTS, 'true');
     }
 
-    const matchSnap = await getDocs(collection(db, 'matches'));
-    if (matchSnap.empty && !matchesInitialized) {
-      console.log('Seeding initial matches to Firestore...');
-      for (const match of initialMatches) {
-        await setDoc(doc(db, 'matches', match.id), cleanFirestoreData(match));
+    if (localStorage.getItem(KEYS.INITIALIZED_MATCHES) !== 'true') {
+      const matchSnap = await getDocs(query(collection(db, 'matches'), limit(1)));
+      if (matchSnap.empty) {
+        for (const match of initialMatches) {
+          await setDoc(doc(db, 'matches', match.id), cleanFirestoreData(match));
+        }
       }
       setRawFlag(KEYS.INITIALIZED_MATCHES, 'true');
     }
 
-    const plySnap = await getDocs(collection(db, 'players'));
-    if (plySnap.empty && !localStorage.getItem(KEYS.INITIALIZED_PLAYERS)) {
-      console.log('Seeding initial players to Firestore...');
-      for (const player of initialPlayers) {
-        await setDoc(doc(db, 'players', player.id), cleanFirestoreData(player));
+    if (localStorage.getItem(KEYS.INITIALIZED_PLAYERS) !== 'true') {
+      const plySnap = await getDocs(query(collection(db, 'players'), limit(1)));
+      if (plySnap.empty) {
+        for (const player of initialPlayers) {
+          await setDoc(doc(db, 'players', player.id), cleanFirestoreData(player));
+        }
       }
       setRawFlag(KEYS.INITIALIZED_PLAYERS, 'true');
     }
 
-    const acadSnap = await getDocs(collection(db, 'academies'));
-    if (acadSnap.empty && !localStorage.getItem(KEYS.INITIALIZED_ACADEMIES)) {
-      console.log('Seeding initial academies to Firestore...');
-      for (const acad of initialAcademies) {
-        await setDoc(doc(db, 'academies', acad.id), cleanFirestoreData(acad));
+    if (localStorage.getItem(KEYS.INITIALIZED_ACADEMIES) !== 'true') {
+      const acadSnap = await getDocs(query(collection(db, 'academies'), limit(1)));
+      if (acadSnap.empty) {
+        for (const acad of initialAcademies) {
+          await setDoc(doc(db, 'academies', acad.id), cleanFirestoreData(acad));
+        }
       }
       setRawFlag(KEYS.INITIALIZED_ACADEMIES, 'true');
     }
 
     const settingsDoc = await getDoc(doc(db, 'settings', 'global'));
     if (!settingsDoc.exists()) {
-      console.log('Seeding settings to Firestore...');
       await setDoc(doc(db, 'settings', 'global'), cleanFirestoreData(initialSettings));
     }
 
-    const photoSnap = await getDocs(collection(db, 'tournament_photos'));
-    if (photoSnap.empty && !localStorage.getItem(KEYS.INITIALIZED_TOURNAMENT_PHOTOS)) {
-      console.log('Seeding tournament photos to Firestore...');
-      for (const photo of initialTournamentPhotos) {
-        await setDoc(doc(db, 'tournament_photos', photo.id), cleanFirestoreData(photo));
+    if (localStorage.getItem(KEYS.INITIALIZED_TOURNAMENT_PHOTOS) !== 'true') {
+      const photoSnap = await getDocs(query(collection(db, 'tournament_photos'), limit(1)));
+      if (photoSnap.empty) {
+        for (const photo of initialTournamentPhotos) {
+          await setDoc(doc(db, 'tournament_photos', photo.id), cleanFirestoreData(photo));
+        }
       }
       setRawFlag(KEYS.INITIALIZED_TOURNAMENT_PHOTOS, 'true');
     }
@@ -1152,122 +1287,201 @@ export async function seedInitialFirestoreData(): Promise<void> {
   }
 }
 
-// ---------------- REALTIME LISTENERS ----------------
+// ---------------- QUOTA-OPTIMIZED LISTENERS & CACHED QUERIES ----------------
 
-export function subscribeProducts(callback: (products: Product[]) => void): () => void {
-  const path = 'products';
-  return onSnapshot(
-    collection(db, path),
-    (snapshot) => {
-      const prods = snapshot.docs.map(d => d.data() as Product);
-      if (typeof window !== 'undefined') {
-        setRawFlag(KEYS.INITIALIZED_PRODUCTS, 'true');
+// Generic TTL-cached one-time fetch + shared subscriber registry (avoids permanent onSnapshot & duplicate reads)
+function subscribeWithTtlFetch<T>(
+  key: string,
+  firestoreQuery: Query,
+  transformDocs: (docs: any[]) => T,
+  getLocalFallback: () => T,
+  initFlagKey: string | null,
+  callback: (data: T) => void,
+  forceRefresh: boolean = false
+): () => void {
+  const unreg = registerCollectionSubscriber(key, callback);
+  const ttlMs = CACHE_TTL_MS[key] || 5 * 60 * 1000;
+
+  if (!forceRefresh && isCacheFresh(key, ttlMs)) {
+    callback(getLocalFallback());
+    return unreg;
+  }
+
+  let fetchPromise = inFlightFetches.get(key);
+  if (!fetchPromise) {
+    fetchPromise = getDocs(firestoreQuery)
+      .then((snapshot) => {
+        const result = transformDocs(snapshot.docs);
+        if (initFlagKey && typeof window !== 'undefined') {
+          setRawFlag(initFlagKey, 'true');
+        }
+        const stripped = setItem(key, result, false);
+        markCacheFresh(key, stripped);
+        notifyCollectionSubscribers(key, result);
+        return result;
+      })
+      .catch((error) => {
+        console.warn(`${key} fetch notice:`, error?.message || error);
+        const fallback = getLocalFallback();
+        notifyCollectionSubscribers(key, fallback);
+        return fallback;
+      })
+      .finally(() => {
+        inFlightFetches.delete(key);
+      });
+    inFlightFetches.set(key, fetchPromise);
+  } else if (memoryCache.has(key)) {
+    callback(getLocalFallback());
+  }
+
+  return unreg;
+}
+
+// Generic shared ref-counted onSnapshot for truly real-time collections (matches, settings, orders)
+function subscribeSharedSnapshot<T>(
+  key: string,
+  attachListener: (onData: (data: T) => void) => () => void,
+  getLocalFallback: () => T,
+  callback: (data: T) => void
+): () => void {
+  const unreg = registerCollectionSubscriber(key, callback);
+
+  if (memoryCache.has(key)) {
+    callback(getLocalFallback());
+  }
+
+  const existing = activeSnapshots.get(key);
+  if (existing) {
+    existing.refCount += 1;
+  } else {
+    const unsub = attachListener((data) => {
+      notifyCollectionSubscribers(key, data);
+    });
+    activeSnapshots.set(key, { unsub, refCount: 1 });
+  }
+
+  return () => {
+    unreg();
+    const entry = activeSnapshots.get(key);
+    if (entry) {
+      entry.refCount -= 1;
+      if (entry.refCount <= 0) {
+        entry.unsub();
+        activeSnapshots.delete(key);
       }
-      setItem(KEYS.PRODUCTS, prods, false);
-      callback(prods);
-    },
-    (error) => {
-      console.warn('Product subscription notice:', error.message);
-      callback(getProducts());
     }
+  };
+}
+
+export function subscribeProducts(callback: (products: Product[]) => void, forceRefresh = false): () => void {
+  return subscribeWithTtlFetch<Product[]>(
+    KEYS.PRODUCTS,
+    query(collection(db, 'products'), limit(100)),
+    (docs) => docs.map(d => d.data() as Product),
+    getProducts,
+    KEYS.INITIALIZED_PRODUCTS,
+    callback,
+    forceRefresh
   );
 }
 
 export function subscribeMatches(callback: (matches: TournamentMatch[]) => void): () => void {
-  const path = 'matches';
-  return onSnapshot(
-    collection(db, path),
-    (snapshot) => {
-      const deletedIds = getDeletedMatchIds();
-      const allMatches = snapshot.docs.map(d => d.data() as TournamentMatch);
-      // Filter out any matches that were explicitly marked as deleted
-      const activeMatches = allMatches.filter(m => !deletedIds.includes(m.id));
-      
-      if (typeof window !== 'undefined') {
-        setRawFlag(KEYS.INITIALIZED_MATCHES, 'true');
-      }
-      setItem(KEYS.MATCHES, activeMatches, false);
-      callback(activeMatches);
-    },
-    (error) => {
-      console.warn('Matches subscription notice:', error.message);
-      callback(getMatches());
-    }
+  return subscribeSharedSnapshot<TournamentMatch[]>(
+    KEYS.MATCHES,
+    (emit) =>
+      onSnapshot(
+        query(collection(db, 'matches'), limit(400)),
+        (snapshot) => {
+          const deletedIds = getDeletedMatchIds();
+          const allMatches = snapshot.docs.map(d => d.data() as TournamentMatch);
+          const activeMatches = allMatches.filter(m => !deletedIds.includes(m.id));
+          if (typeof window !== 'undefined') {
+            setRawFlag(KEYS.INITIALIZED_MATCHES, 'true');
+          }
+          setItem(KEYS.MATCHES, activeMatches, false);
+          emit(activeMatches);
+        },
+        (error) => {
+          console.warn('Matches subscription notice:', error.message);
+          emit(getMatches());
+        }
+      ),
+    getMatches,
+    callback
   );
 }
 
-export function subscribePlayers(callback: (players: Player[]) => void): () => void {
-  const path = 'players';
-  return onSnapshot(
-    collection(db, path),
-    (snapshot) => {
-      const players = snapshot.docs.map(d => d.data() as Player);
-      if (typeof window !== 'undefined') {
-        setRawFlag(KEYS.INITIALIZED_PLAYERS, 'true');
-      }
-      setItem(KEYS.PLAYERS, players, false);
-      callback(players);
-    },
-    (error) => {
-      console.warn('Players subscription notice:', error.message);
-      callback(getPlayers());
-    }
+export function subscribePlayers(callback: (players: Player[]) => void, forceRefresh = false): () => void {
+  return subscribeWithTtlFetch<Player[]>(
+    KEYS.PLAYERS,
+    query(collection(db, 'players'), limit(500)),
+    (docs) => docs.map(d => d.data() as Player),
+    getPlayers,
+    KEYS.INITIALIZED_PLAYERS,
+    callback,
+    forceRefresh
   );
 }
 
-export function subscribeAcademies(callback: (academies: Academy[]) => void): () => void {
-  const path = 'academies';
-  return onSnapshot(
-    collection(db, path),
-    (snapshot) => {
-      const academies = snapshot.docs.map(d => d.data() as Academy);
-      if (typeof window !== 'undefined') {
-        setRawFlag(KEYS.INITIALIZED_ACADEMIES, 'true');
-      }
-      setItem(KEYS.ACADEMIES, academies, false);
-      callback(academies);
-    },
-    (error) => {
-      console.warn('Academies subscription notice:', error.message);
-      callback(getAcademies());
-    }
+export function subscribeAcademies(callback: (academies: Academy[]) => void, forceRefresh = false): () => void {
+  return subscribeWithTtlFetch<Academy[]>(
+    KEYS.ACADEMIES,
+    query(collection(db, 'academies'), limit(100)),
+    (docs) => docs.map(d => d.data() as Academy),
+    getAcademies,
+    KEYS.INITIALIZED_ACADEMIES,
+    callback,
+    forceRefresh
   );
 }
 
 export function subscribeOrders(callback: (orders: OrderQuotation[]) => void): () => void {
-  const path = 'orders';
-  return onSnapshot(
-    collection(db, path),
-    (snapshot) => {
-      const orders = snapshot.docs.map(d => d.data() as OrderQuotation);
-      setItem(KEYS.ORDERS, orders, false);
-      callback(orders);
-    },
-    (error) => {
-      // Non-admins will get permission denied which is expected because orders are private to admins
-      console.info('Orders access notice:', error.message);
-      callback(getOrders());
-    }
+  if (!auth.currentUser) {
+    callback(getOrders());
+    return () => {};
+  }
+  return subscribeSharedSnapshot<OrderQuotation[]>(
+    KEYS.ORDERS,
+    (emit) =>
+      onSnapshot(
+        query(collection(db, 'orders'), limit(150)),
+        (snapshot) => {
+          const orders = snapshot.docs.map(d => d.data() as OrderQuotation);
+          setItem(KEYS.ORDERS, orders, false);
+          emit(orders);
+        },
+        (error) => {
+          console.info('Orders access notice:', error.message);
+          emit(getOrders());
+        }
+      ),
+    getOrders,
+    callback
   );
 }
 
 export function subscribeSettings(callback: (settings: AppSettings) => void): () => void {
-  const path = 'settings';
-  return onSnapshot(
-    doc(db, path, 'global'),
-    (snapshot) => {
-      if (snapshot.exists()) {
-        const settings = snapshot.data() as AppSettings;
-        setItem(KEYS.SETTINGS, settings, false);
-        callback(settings);
-      } else {
-        callback(getSettings());
-      }
-    },
-    (error) => {
-      console.warn('Settings subscription notice:', error.message);
-      callback(getSettings());
-    }
+  return subscribeSharedSnapshot<AppSettings>(
+    KEYS.SETTINGS,
+    (emit) =>
+      onSnapshot(
+        doc(db, 'settings', 'global'),
+        (snapshot) => {
+          if (snapshot.exists()) {
+            const settings = snapshot.data() as AppSettings;
+            setItem(KEYS.SETTINGS, settings, false);
+            emit(settings);
+          } else {
+            emit(getSettings());
+          }
+        },
+        (error) => {
+          console.warn('Settings subscription notice:', error.message);
+          emit(getSettings());
+        }
+      ),
+    getSettings,
+    callback
   );
 }
 
@@ -1453,7 +1667,9 @@ export async function saveQuiniela(entry: QuinielaEntry): Promise<QuinielaEntry[
 
   // Sort by points descending
   updated.sort((a, b) => b.totalPoints - a.totalPoints || b.exactHitsCount - a.exactHitsCount);
-  setItem(KEYS.QUINIELAS, updated);
+  const stripped = setItem(KEYS.QUINIELAS, updated);
+  markCacheFresh(KEYS.QUINIELAS, stripped);
+  notifyCollectionSubscribers(KEYS.QUINIELAS, updated);
 
   try {
     await setDoc(doc(db, 'quinielas', entry.id), cleanFirestoreData(entry));
@@ -1473,7 +1689,9 @@ export async function deleteQuiniela(id: string): Promise<QuinielaEntry[]> {
 
   const current = getQuinielas();
   const updated = current.filter(q => q.id !== id);
-  setItem(KEYS.QUINIELAS, updated);
+  const stripped = setItem(KEYS.QUINIELAS, updated);
+  markCacheFresh(KEYS.QUINIELAS, stripped);
+  notifyCollectionSubscribers(KEYS.QUINIELAS, updated);
 
   try {
     await deleteDoc(doc(db, 'quinielas', id));
@@ -1492,6 +1710,8 @@ export async function deleteAllQuinielas(): Promise<QuinielaEntry[]> {
   const current = getQuinielas();
   current.forEach(q => markQuinielaAsDeleted(q.id));
   setItem(KEYS.QUINIELAS, []);
+  markCacheFresh(KEYS.QUINIELAS, false);
+  notifyCollectionSubscribers(KEYS.QUINIELAS, []);
 
   for (const q of current) {
     try {
@@ -1513,12 +1733,14 @@ export async function deleteSampleQuinielas(): Promise<QuinielaEntry[]> {
   sampleIds.forEach(id => markQuinielaAsDeleted(id));
   const current = getQuinielas();
   const updated = current.filter(q => !sampleIds.includes(q.id));
-  setItem(KEYS.QUINIELAS, updated);
+  const stripped = setItem(KEYS.QUINIELAS, updated);
+  markCacheFresh(KEYS.QUINIELAS, stripped);
+  notifyCollectionSubscribers(KEYS.QUINIELAS, updated);
 
   for (const id of sampleIds) {
     try {
       await deleteDoc(doc(db, 'quinielas', id));
-    } catch (err) {
+    } catch {
       // ignore
     }
   }
@@ -1536,19 +1758,21 @@ export async function recalculateAllQuinielas(
 ): Promise<QuinielaEntry[]> {
   let sourceEntries = entriesList && entriesList.length > 0 ? [...entriesList] : getQuinielas();
 
-  // If online, fetch from Firestore to guarantee every remote participant is recalculated
-  try {
-    const snap = await getDocs(collection(db, 'quinielas'));
-    if (!snap.empty) {
-      const firestoreList = snap.docs.map(d => ({ ...d.data(), id: d.id } as QuinielaEntry));
-      const deletedIds = getDeletedQuinielaIds();
-      const map = new Map<string, QuinielaEntry>();
-      firestoreList.filter(q => !deletedIds.includes(q.id)).forEach(q => map.set(q.id, q));
-      sourceEntries.filter(q => !deletedIds.includes(q.id)).forEach(q => map.set(q.id, q));
-      sourceEntries = Array.from(map.values());
+  // Only read remote quinielas if not passed in and local cache is stale
+  if ((!entriesList || entriesList.length === 0) && !isCacheFresh(KEYS.QUINIELAS, CACHE_TTL_MS[KEYS.QUINIELAS])) {
+    try {
+      const snap = await getDocs(query(collection(db, 'quinielas'), limit(200)));
+      if (!snap.empty) {
+        const firestoreList = snap.docs.map(d => ({ ...d.data(), id: d.id } as QuinielaEntry));
+        const deletedIds = getDeletedQuinielaIds();
+        const map = new Map<string, QuinielaEntry>();
+        firestoreList.filter(q => !deletedIds.includes(q.id)).forEach(q => map.set(q.id, q));
+        sourceEntries.filter(q => !deletedIds.includes(q.id)).forEach(q => map.set(q.id, q));
+        sourceEntries = Array.from(map.values());
+      }
+    } catch (err) {
+      console.warn('Could not fetch remote quinielas during recalculate:', err);
     }
-  } catch (err) {
-    console.warn('Could not fetch remote quinielas during recalculate:', err);
   }
 
   const validMatchIds = new Set(matches.map(m => m.id));
@@ -1571,28 +1795,40 @@ export async function recalculateAllQuinielas(
     }
   }
 
+  const changedEntries: QuinielaEntry[] = [];
+
   const updated = sourceEntries.map(entry => {
-    // Purge any predictions for matches that were deleted or no longer exist
-    let cleanPreds = entry.predictions || {};
-    if (entry.predictions) {
-      const sanitized: Record<string, MatchPredictionScore> = {};
-      for (const [mId, pred] of Object.entries(entry.predictions)) {
-        if (validMatchIds.has(mId) && !deletedMatchIds.has(mId)) {
-          sanitized[mId] = pred;
-        }
+    const prevPreds = entry.predictions || {};
+    const sanitized: Record<string, MatchPredictionScore> = {};
+    let predsChanged = false;
+    for (const [mId, pred] of Object.entries(prevPreds)) {
+      if (validMatchIds.has(mId) && !deletedMatchIds.has(mId)) {
+        sanitized[mId] = pred;
+      } else {
+        predsChanged = true;
       }
-      cleanPreds = sanitized;
     }
 
-    const stats = computeTotalQuinielaStats(cleanPreds, matches);
-    return {
+    const stats = computeTotalQuinielaStats(sanitized, matches);
+    const scoreChanged =
+      entry.totalPoints !== stats.totalPoints ||
+      entry.exactHitsCount !== stats.exactHitsCount ||
+      entry.outcomeHitsCount !== stats.outcomeHitsCount;
+
+    if (!predsChanged && !scoreChanged) {
+      return entry;
+    }
+
+    const nextEntry: QuinielaEntry = {
       ...entry,
-      predictions: cleanPreds,
+      predictions: sanitized,
       totalPoints: stats.totalPoints,
       exactHitsCount: stats.exactHitsCount,
       outcomeHitsCount: stats.outcomeHitsCount,
       updatedAt: new Date().toISOString()
     };
+    changedEntries.push(nextEntry);
+    return nextEntry;
   });
 
   updated.sort((a, b) => 
@@ -1602,9 +1838,12 @@ export async function recalculateAllQuinielas(
     a.userName.localeCompare(b.userName)
   );
 
-  setItem(KEYS.QUINIELAS, updated);
+  const stripped = setItem(KEYS.QUINIELAS, updated);
+  markCacheFresh(KEYS.QUINIELAS, stripped);
+  notifyCollectionSubscribers(KEYS.QUINIELAS, updated);
 
-  for (const entry of updated) {
+  // Only write entries whose points or predictions actually changed
+  for (const entry of changedEntries) {
     try {
       await setDoc(doc(db, 'quinielas', entry.id), cleanFirestoreData(entry));
     } catch (err) {
@@ -1646,52 +1885,46 @@ export async function purgeAllOrphanedPredictions(
   return await recalculateAllQuinielas(currentMatches);
 }
 
-export function subscribeQuinielas(callback: (quinielas: QuinielaEntry[]) => void): () => void {
-  const path = 'quinielas';
-  return onSnapshot(
-    collection(db, path),
-    (snapshot) => {
+export function subscribeQuinielas(callback: (quinielas: QuinielaEntry[]) => void, forceRefresh = false): () => void {
+  return subscribeWithTtlFetch<QuinielaEntry[]>(
+    KEYS.QUINIELAS,
+    query(collection(db, 'quinielas'), limit(200)),
+    (docs) => {
       const deletedIds = getDeletedQuinielaIds();
       const currentMatches = getMatches();
       const validMatchIds = new Set(currentMatches.map(m => m.id));
       const deletedMatchIds = new Set(getDeletedMatchIds());
 
-      if (!snapshot.empty) {
-        const list = snapshot.docs
-          .map(d => {
-            const entry = { ...d.data(), id: d.id } as QuinielaEntry;
-            if (entry.predictions) {
-              const cleanPreds: Record<string, MatchPredictionScore> = {};
-              let hasOrphan = false;
-              for (const [mId, score] of Object.entries(entry.predictions)) {
-                if (validMatchIds.has(mId) && !deletedMatchIds.has(mId)) {
-                  cleanPreds[mId] = score;
-                } else {
-                  hasOrphan = true;
-                }
-              }
-              if (hasOrphan) {
-                entry.predictions = cleanPreds;
+      if (docs.length === 0) return getQuinielas();
+
+      const list = docs
+        .map(d => {
+          const entry = { ...d.data(), id: d.id } as QuinielaEntry;
+          if (entry.predictions) {
+            const cleanPreds: Record<string, MatchPredictionScore> = {};
+            let hasOrphan = false;
+            for (const [mId, score] of Object.entries(entry.predictions)) {
+              if (validMatchIds.has(mId) && !deletedMatchIds.has(mId)) {
+                cleanPreds[mId] = score;
+              } else {
+                hasOrphan = true;
               }
             }
-            return entry;
-          })
-          .filter(q => !deletedIds.includes(q.id));
+            if (hasOrphan) {
+              entry.predictions = cleanPreds;
+            }
+          }
+          return entry;
+        })
+        .filter(q => !deletedIds.includes(q.id));
 
-        list.sort((a, b) => b.totalPoints - a.totalPoints || b.exactHitsCount - a.exactHitsCount);
-        if (typeof window !== 'undefined') {
-          setRawFlag(KEYS.INITIALIZED_QUINIELAS, 'true');
-        }
-        setItem(KEYS.QUINIELAS, list, false);
-        callback(list);
-      } else {
-        callback(getQuinielas());
-      }
+      list.sort((a, b) => b.totalPoints - a.totalPoints || b.exactHitsCount - a.exactHitsCount);
+      return list;
     },
-    (error) => {
-      console.warn('Quinielas subscription notice:', error.message);
-      callback(getQuinielas());
-    }
+    getQuinielas,
+    KEYS.INITIALIZED_QUINIELAS,
+    callback,
+    forceRefresh
   );
 }
 
@@ -1705,6 +1938,12 @@ export function getClientWorks(): ClientWorkItem[] {
 }
 
 export async function saveClientWork(item: ClientWorkItem): Promise<ClientWorkItem[]> {
+  try {
+    await setDoc(doc(db, 'client_works', item.id), cleanFirestoreData(item));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `client_works/${item.id}`);
+  }
+
   unmarkClientWorkAsDeleted(item.id);
   const current = getClientWorks();
   const existsIdx = current.findIndex(w => w.id === item.id);
@@ -1718,25 +1957,14 @@ export async function saveClientWork(item: ClientWorkItem): Promise<ClientWorkIt
   if (typeof window !== 'undefined') {
     setRawFlag(KEYS.INITIALIZED_CLIENT_WORKS, 'true');
   }
-  setItem(KEYS.CLIENT_WORKS, updated);
+  const stripped = setItem(KEYS.CLIENT_WORKS, updated);
+  markCacheFresh(KEYS.CLIENT_WORKS, stripped);
+  notifyCollectionSubscribers(KEYS.CLIENT_WORKS, updated);
 
-  try {
-    await setDoc(doc(db, 'client_works', item.id), cleanFirestoreData(item));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `client_works/${item.id}`);
-  }
   return updated;
 }
 
 export async function deleteClientWork(id: string): Promise<ClientWorkItem[]> {
-  markClientWorkAsDeleted(id);
-  const current = getClientWorks();
-  const updated = current.filter(w => w.id !== id);
-  if (typeof window !== 'undefined') {
-    setRawFlag(KEYS.INITIALIZED_CLIENT_WORKS, 'true');
-  }
-  setItem(KEYS.CLIENT_WORKS, updated);
-
   try {
     await deleteDoc(doc(db, 'client_works', id));
   } catch (err) {
@@ -1747,34 +1975,38 @@ export async function deleteClientWork(id: string): Promise<ClientWorkItem[]> {
   } catch {
     // Ignore alias if absent
   }
+
+  markClientWorkAsDeleted(id);
+  const current = getClientWorks();
+  const updated = current.filter(w => w.id !== id);
+  if (typeof window !== 'undefined') {
+    setRawFlag(KEYS.INITIALIZED_CLIENT_WORKS, 'true');
+  }
+  const stripped = setItem(KEYS.CLIENT_WORKS, updated);
+  markCacheFresh(KEYS.CLIENT_WORKS, stripped);
+  notifyCollectionSubscribers(KEYS.CLIENT_WORKS, updated);
+
   return updated;
 }
 
-export function subscribeClientWorks(callback: (items: ClientWorkItem[]) => void): () => void {
-  const path = 'client_works';
-  return onSnapshot(
-    collection(db, path),
-    (snapshot) => {
+export function subscribeClientWorks(callback: (items: ClientWorkItem[]) => void, forceRefresh = false): () => void {
+  return subscribeWithTtlFetch<ClientWorkItem[]>(
+    KEYS.CLIENT_WORKS,
+    query(collection(db, 'client_works'), limit(120)),
+    (docs) => {
       const deletedIds = getDeletedClientWorkIds();
-      if (!snapshot.empty) {
-        const list = snapshot.docs
-          .map(d => ({ ...d.data(), id: d.id } as ClientWorkItem))
-          .filter(w => !deletedIds.includes(w.id));
-        if (typeof window !== 'undefined') {
-          setRawFlag(KEYS.INITIALIZED_CLIENT_WORKS, 'true');
-        }
-        setItem(KEYS.CLIENT_WORKS, list, false);
-        callback(list);
-      } else {
-        const fallbackList = getClientWorks().filter(w => !deletedIds.includes(w.id));
-        callback(fallbackList);
-      }
+      if (docs.length === 0) return getClientWorks().filter(w => !deletedIds.includes(w.id));
+      return docs
+        .map(d => ({ ...d.data(), id: d.id } as ClientWorkItem))
+        .filter(w => !deletedIds.includes(w.id));
     },
-    (error) => {
-      console.warn('Client works subscription notice:', error.message);
+    () => {
       const deletedIds = getDeletedClientWorkIds();
-      callback(getClientWorks().filter(w => !deletedIds.includes(w.id)));
-    }
+      return getClientWorks().filter(w => !deletedIds.includes(w.id));
+    },
+    KEYS.INITIALIZED_CLIENT_WORKS,
+    callback,
+    forceRefresh
   );
 }
 
@@ -1790,6 +2022,12 @@ export function getTournamentPhotos(): TournamentPhoto[] {
 }
 
 export async function saveTournamentPhoto(photo: TournamentPhoto): Promise<TournamentPhoto[]> {
+  try {
+    await setDoc(doc(db, 'tournament_photos', photo.id), cleanFirestoreData(photo));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `tournament_photos/${photo.id}`);
+  }
+
   unmarkTournamentPhotoAsDeleted(photo.id);
   const current = getTournamentPhotos();
   const existsIdx = current.findIndex(p => p.id === photo.id);
@@ -1804,25 +2042,14 @@ export async function saveTournamentPhoto(photo: TournamentPhoto): Promise<Tourn
   if (typeof window !== 'undefined') {
     setRawFlag(KEYS.INITIALIZED_TOURNAMENT_PHOTOS, 'true');
   }
-  setItem(KEYS.TOURNAMENT_PHOTOS, updated);
+  const stripped = setItem(KEYS.TOURNAMENT_PHOTOS, updated);
+  markCacheFresh(KEYS.TOURNAMENT_PHOTOS, stripped);
+  notifyCollectionSubscribers(KEYS.TOURNAMENT_PHOTOS, updated);
 
-  try {
-    await setDoc(doc(db, 'tournament_photos', photo.id), cleanFirestoreData(photo));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `tournament_photos/${photo.id}`);
-  }
   return updated;
 }
 
 export async function deleteTournamentPhoto(id: string): Promise<TournamentPhoto[]> {
-  markTournamentPhotoAsDeleted(id);
-  const current = getTournamentPhotos();
-  const updated = current.filter(p => p.id !== id);
-  if (typeof window !== 'undefined') {
-    setRawFlag(KEYS.INITIALIZED_TOURNAMENT_PHOTOS, 'true');
-  }
-  setItem(KEYS.TOURNAMENT_PHOTOS, updated);
-
   try {
     await deleteDoc(doc(db, 'tournament_photos', id));
   } catch (err) {
@@ -1833,6 +2060,17 @@ export async function deleteTournamentPhoto(id: string): Promise<TournamentPhoto
   } catch {
     // Ignore alias
   }
+
+  markTournamentPhotoAsDeleted(id);
+  const current = getTournamentPhotos();
+  const updated = current.filter(p => p.id !== id);
+  if (typeof window !== 'undefined') {
+    setRawFlag(KEYS.INITIALIZED_TOURNAMENT_PHOTOS, 'true');
+  }
+  const stripped = setItem(KEYS.TOURNAMENT_PHOTOS, updated);
+  markCacheFresh(KEYS.TOURNAMENT_PHOTOS, stripped);
+  notifyCollectionSubscribers(KEYS.TOURNAMENT_PHOTOS, updated);
+
   return updated;
 }
 
@@ -1861,7 +2099,9 @@ export async function toggleLikeTournamentPhoto(photoId: string): Promise<{ like
 
   if (target) {
     target.likesCount = newCount;
-    setItem(KEYS.TOURNAMENT_PHOTOS, photos);
+    const stripped = setItem(KEYS.TOURNAMENT_PHOTOS, photos);
+    markCacheFresh(KEYS.TOURNAMENT_PHOTOS, stripped);
+    notifyCollectionSubscribers(KEYS.TOURNAMENT_PHOTOS, photos);
   }
 
   // Update in Firestore
@@ -1881,34 +2121,31 @@ export async function toggleLikeTournamentPhoto(photoId: string): Promise<{ like
   return { liked: nextLiked, count: newCount };
 }
 
-export function subscribeTournamentPhotos(callback: (photos: TournamentPhoto[]) => void): () => void {
-  const path = 'tournament_photos';
-  return onSnapshot(
-    collection(db, path),
-    (snapshot) => {
+export function subscribeTournamentPhotos(callback: (photos: TournamentPhoto[]) => void, forceRefresh = false): () => void {
+  return subscribeWithTtlFetch<TournamentPhoto[]>(
+    KEYS.TOURNAMENT_PHOTOS,
+    query(collection(db, 'tournament_photos'), limit(150)),
+    (docs) => {
       const deletedIds = getDeletedTournamentPhotoIds();
-      if (!snapshot.empty) {
-        const list = snapshot.docs
-          .map(d => ({ ...d.data(), id: d.id } as TournamentPhoto))
+      if (docs.length === 0) {
+        return getTournamentPhotos()
           .filter(p => !deletedIds.includes(p.id))
           .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
-        if (typeof window !== 'undefined') {
-          setRawFlag(KEYS.INITIALIZED_TOURNAMENT_PHOTOS, 'true');
-        }
-        setItem(KEYS.TOURNAMENT_PHOTOS, list, false);
-        callback(list);
-      } else {
-        const fallbackList = getTournamentPhotos()
-          .filter(p => !deletedIds.includes(p.id))
-          .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
-        callback(fallbackList);
       }
+      return docs
+        .map(d => ({ ...d.data(), id: d.id } as TournamentPhoto))
+        .filter(p => !deletedIds.includes(p.id))
+        .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
     },
-    (error) => {
-      console.warn('Tournament photos subscription notice:', error.message);
+    () => {
       const deletedIds = getDeletedTournamentPhotoIds();
-      callback(getTournamentPhotos().filter(p => !deletedIds.includes(p.id)));
-    }
+      return getTournamentPhotos()
+        .filter(p => !deletedIds.includes(p.id))
+        .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+    },
+    KEYS.INITIALIZED_TOURNAMENT_PHOTOS,
+    callback,
+    forceRefresh
   );
 }
 

@@ -31,13 +31,13 @@ import {
   subscribeSettings,
   subscribeQuinielas,
   subscribeClientWorks,
-  subscribeTournamentPhotos,
-  seedInitialFirestoreData
+  subscribeTournamentPhotos
 } from './services/storage';
-import { AuthProvider } from './services/authContext';
+import { AuthProvider, useAuth } from './services/authContext';
 import { MessageCircle } from 'lucide-react';
 
 function AppContent() {
+  const { isAdmin } = useAuth();
   const [currentPage, setCurrentPage] = useState<NavPage>(() => {
     const params = new URLSearchParams(window.location.search);
     const pageParam = params.get('page') as NavPage;
@@ -145,34 +145,45 @@ function AppContent() {
     };
     window.addEventListener('emiliatex_storage_update', handleStorageUpdate);
 
-    // Subscribe to Firestore Realtime updates
+    // Subscribe only to core lightweight/live data on initial mount
     const unsubProducts = subscribeProducts((prods) => setProducts(prods));
     const unsubMatches = subscribeMatches((m) => setMatches(m));
-    const unsubPlayers = subscribePlayers((p) => setPlayers(p));
-    const unsubAcademies = subscribeAcademies((a) => setAcademies(a));
-    const unsubOrders = subscribeOrders((o) => setOrders(o));
     const unsubSettings = subscribeSettings((s) => setSettings(s));
-    const unsubQuinielas = subscribeQuinielas((q) => setQuinielas(q));
-    const unsubClientWorks = subscribeClientWorks((works) => setClientWorks(works));
-    const unsubTournamentPhotos = subscribeTournamentPhotos((photos) => setTournamentPhotos(photos));
-
-    // Attempt seed to populate Firestore if collections are blank
-    seedInitialFirestoreData().catch(() => {});
 
     return () => {
       window.removeEventListener('popstate', handlePopState);
       window.removeEventListener('emiliatex_storage_update', handleStorageUpdate);
       unsubProducts();
       unsubMatches();
-      unsubPlayers();
-      unsubAcademies();
-      unsubOrders();
       unsubSettings();
-      unsubQuinielas();
-      unsubClientWorks();
-      unsubTournamentPhotos();
     };
   }, []);
+
+  // Route-scoped lazy fetching/subscriptions so visitors only load collections their view needs
+  useEffect(() => {
+    const unsubs: Array<() => void> = [];
+
+    if (currentPage === 'home' || currentPage === 'gallery' || currentPage === 'admin') {
+      unsubs.push(subscribeClientWorks((works) => setClientWorks(works)));
+    }
+    if (currentPage === 'gallery' || currentPage === 'tournament' || currentPage === 'admin') {
+      unsubs.push(subscribeTournamentPhotos((photos) => setTournamentPhotos(photos)));
+    }
+    if (currentPage === 'tournament' || currentPage === 'admin' || Boolean(selectedMatchId)) {
+      unsubs.push(subscribeAcademies((a) => setAcademies(a)));
+      unsubs.push(subscribePlayers((p) => setPlayers(p)));
+    }
+    if (currentPage === 'quiniela' || currentPage === 'admin') {
+      unsubs.push(subscribeQuinielas((q) => setQuinielas(q)));
+    }
+    if (currentPage === 'admin' && isAdmin) {
+      unsubs.push(subscribeOrders((o) => setOrders(o)));
+    }
+
+    return () => {
+      unsubs.forEach(unsub => unsub());
+    };
+  }, [currentPage, selectedMatchId, isAdmin]);
 
   const handleNavigate = (page: NavPage) => {
     setCurrentPage(page);
