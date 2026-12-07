@@ -48,13 +48,82 @@ const KEYS = {
   LIKED_TOURNAMENT_PHOTO_IDS: 'emiliatex_liked_tournament_photo_ids_v1',
 };
 
-// Safe localStorage accessor
+// In-memory primary cache so app state never breaks if localStorage reaches its 5MB quota
+const memoryCache = new Map<string, unknown>();
+
+const HEAVY_CACHE_KEYS: string[] = [
+  KEYS.TOURNAMENT_PHOTOS,
+  KEYS.CLIENT_WORKS,
+  KEYS.PLAYERS,
+  KEYS.MATCHES,
+  KEYS.PRODUCTS,
+  KEYS.ORDERS,
+  KEYS.QUINIELAS,
+  KEYS.ACADEMIES,
+];
+
+// Strip large inline base64 data:image blobs (> 4KB) ONLY from the localStorage backup copy
+// (full objects remain intact in memoryCache and Firestore).
+function stripHeavyDataUrlsForCache(value: unknown): unknown {
+  if (typeof value === 'string') {
+    if (value.startsWith('data:') && value.length > 4096) {
+      return '';
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map(stripHeavyDataUrlsForCache);
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = stripHeavyDataUrlsForCache(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function evictHeavyCaches(exceptKey?: string): void {
+  if (typeof window === 'undefined') return;
+  for (const cacheKey of HEAVY_CACHE_KEYS) {
+    if (cacheKey !== exceptKey) {
+      try {
+        localStorage.removeItem(cacheKey);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function setRawFlag(key: string, value: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (localStorage.getItem(key) === value) return;
+    localStorage.setItem(key, value);
+  } catch {
+    evictHeavyCaches(key);
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+      // Non-fatal if browser blocks storage completely
+    }
+  }
+}
+
+// Safe localStorage accessor with in-memory cache backing
 function getItem<T>(key: string, fallback: T): T {
+  if (memoryCache.has(key)) {
+    return memoryCache.get(key) as T;
+  }
   if (typeof window === 'undefined') return fallback;
   try {
     const raw = localStorage.getItem(key);
     if (raw === null) return fallback;
-    return JSON.parse(raw) as T;
+    const parsed = JSON.parse(raw) as T;
+    memoryCache.set(key, parsed);
+    return parsed;
   } catch (err) {
     console.warn(`Error reading ${key} from localStorage:`, err);
     return fallback;
@@ -62,22 +131,44 @@ function getItem<T>(key: string, fallback: T): T {
 }
 
 function setItem<T>(key: string, value: T, notify: boolean = true): void {
+  const prevInMemory = memoryCache.get(key);
+  memoryCache.set(key, value);
+
   if (typeof window === 'undefined') return;
+
   try {
-    const serialized = JSON.stringify(value);
+    const cacheSafeValue = stripHeavyDataUrlsForCache(value);
+    const serialized = JSON.stringify(cacheSafeValue);
     const existing = localStorage.getItem(key);
-    // If the content is identical, do not rewrite and do not dispatch notification
-    if (existing === serialized) {
+
+    if (existing === serialized && prevInMemory !== undefined) {
       return;
     }
-    localStorage.setItem(key, serialized);
+
+    try {
+      localStorage.setItem(key, serialized);
+    } catch {
+      // Evict other bulky collection caches and retry once before dropping localStorage backup for this key
+      evictHeavyCaches(key);
+      try {
+        localStorage.setItem(key, serialized);
+      } catch {
+        try {
+          localStorage.removeItem(key);
+        } catch {
+          // ignore
+        }
+        console.warn(`Skipped localStorage persistence for ${key} (quota limit); keeping live data in memory & Firestore.`);
+      }
+    }
+
     if (notify) {
       setTimeout(() => {
         window.dispatchEvent(new CustomEvent('emiliatex_storage_update', { detail: { key } }));
       }, 0);
     }
   } catch (err) {
-    console.error(`Error saving ${key} to localStorage:`, err);
+    console.warn(`Cache sync notice for ${key}:`, err);
   }
 }
 
@@ -290,7 +381,7 @@ export async function saveMatch(match: TournamentMatch): Promise<TournamentMatch
   }
   
   if (typeof window !== 'undefined') {
-    localStorage.setItem(KEYS.INITIALIZED_MATCHES, 'true');
+    setRawFlag(KEYS.INITIALIZED_MATCHES, 'true');
   }
   setItem(KEYS.MATCHES, updated);
 
@@ -320,7 +411,7 @@ export async function deleteMatch(id: string): Promise<TournamentMatch[]> {
   // Permanently record as deleted
   markMatchAsDeleted(id);
   if (typeof window !== 'undefined') {
-    localStorage.setItem(KEYS.INITIALIZED_MATCHES, 'true');
+    setRawFlag(KEYS.INITIALIZED_MATCHES, 'true');
   }
 
   const current = getMatches();
@@ -356,7 +447,7 @@ export async function deleteAllMatches(): Promise<TournamentMatch[]> {
     }
   }
   if (typeof window !== 'undefined') {
-    localStorage.setItem(KEYS.INITIALIZED_MATCHES, 'true');
+    setRawFlag(KEYS.INITIALIZED_MATCHES, 'true');
   }
   setItem(KEYS.MATCHES, []);
 
@@ -1012,7 +1103,7 @@ export async function seedInitialFirestoreData(): Promise<void> {
       for (const prod of initialProducts) {
         await setDoc(doc(db, 'products', prod.id), cleanFirestoreData(prod));
       }
-      localStorage.setItem(KEYS.INITIALIZED_PRODUCTS, 'true');
+      setRawFlag(KEYS.INITIALIZED_PRODUCTS, 'true');
     }
 
     const matchSnap = await getDocs(collection(db, 'matches'));
@@ -1021,7 +1112,7 @@ export async function seedInitialFirestoreData(): Promise<void> {
       for (const match of initialMatches) {
         await setDoc(doc(db, 'matches', match.id), cleanFirestoreData(match));
       }
-      localStorage.setItem(KEYS.INITIALIZED_MATCHES, 'true');
+      setRawFlag(KEYS.INITIALIZED_MATCHES, 'true');
     }
 
     const plySnap = await getDocs(collection(db, 'players'));
@@ -1030,7 +1121,7 @@ export async function seedInitialFirestoreData(): Promise<void> {
       for (const player of initialPlayers) {
         await setDoc(doc(db, 'players', player.id), cleanFirestoreData(player));
       }
-      localStorage.setItem(KEYS.INITIALIZED_PLAYERS, 'true');
+      setRawFlag(KEYS.INITIALIZED_PLAYERS, 'true');
     }
 
     const acadSnap = await getDocs(collection(db, 'academies'));
@@ -1039,7 +1130,7 @@ export async function seedInitialFirestoreData(): Promise<void> {
       for (const acad of initialAcademies) {
         await setDoc(doc(db, 'academies', acad.id), cleanFirestoreData(acad));
       }
-      localStorage.setItem(KEYS.INITIALIZED_ACADEMIES, 'true');
+      setRawFlag(KEYS.INITIALIZED_ACADEMIES, 'true');
     }
 
     const settingsDoc = await getDoc(doc(db, 'settings', 'global'));
@@ -1054,7 +1145,7 @@ export async function seedInitialFirestoreData(): Promise<void> {
       for (const photo of initialTournamentPhotos) {
         await setDoc(doc(db, 'tournament_photos', photo.id), cleanFirestoreData(photo));
       }
-      localStorage.setItem(KEYS.INITIALIZED_TOURNAMENT_PHOTOS, 'true');
+      setRawFlag(KEYS.INITIALIZED_TOURNAMENT_PHOTOS, 'true');
     }
   } catch (err) {
     console.warn('Seed operation skipped or restricted:', err);
@@ -1070,7 +1161,7 @@ export function subscribeProducts(callback: (products: Product[]) => void): () =
     (snapshot) => {
       const prods = snapshot.docs.map(d => d.data() as Product);
       if (typeof window !== 'undefined') {
-        localStorage.setItem(KEYS.INITIALIZED_PRODUCTS, 'true');
+        setRawFlag(KEYS.INITIALIZED_PRODUCTS, 'true');
       }
       setItem(KEYS.PRODUCTS, prods, false);
       callback(prods);
@@ -1093,7 +1184,7 @@ export function subscribeMatches(callback: (matches: TournamentMatch[]) => void)
       const activeMatches = allMatches.filter(m => !deletedIds.includes(m.id));
       
       if (typeof window !== 'undefined') {
-        localStorage.setItem(KEYS.INITIALIZED_MATCHES, 'true');
+        setRawFlag(KEYS.INITIALIZED_MATCHES, 'true');
       }
       setItem(KEYS.MATCHES, activeMatches, false);
       callback(activeMatches);
@@ -1112,7 +1203,7 @@ export function subscribePlayers(callback: (players: Player[]) => void): () => v
     (snapshot) => {
       const players = snapshot.docs.map(d => d.data() as Player);
       if (typeof window !== 'undefined') {
-        localStorage.setItem(KEYS.INITIALIZED_PLAYERS, 'true');
+        setRawFlag(KEYS.INITIALIZED_PLAYERS, 'true');
       }
       setItem(KEYS.PLAYERS, players, false);
       callback(players);
@@ -1131,7 +1222,7 @@ export function subscribeAcademies(callback: (academies: Academy[]) => void): ()
     (snapshot) => {
       const academies = snapshot.docs.map(d => d.data() as Academy);
       if (typeof window !== 'undefined') {
-        localStorage.setItem(KEYS.INITIALIZED_ACADEMIES, 'true');
+        setRawFlag(KEYS.INITIALIZED_ACADEMIES, 'true');
       }
       setItem(KEYS.ACADEMIES, academies, false);
       callback(academies);
@@ -1320,7 +1411,7 @@ export function saveUserLocalQuiniela(data: { userName: string; userPhone: strin
 
 export async function saveQuiniela(entry: QuinielaEntry): Promise<QuinielaEntry[]> {
   if (typeof window !== 'undefined') {
-    localStorage.setItem(KEYS.INITIALIZED_QUINIELAS, 'true');
+    setRawFlag(KEYS.INITIALIZED_QUINIELAS, 'true');
   }
 
   // If was previously marked deleted, unmark
@@ -1377,7 +1468,7 @@ export async function deleteQuiniela(id: string): Promise<QuinielaEntry[]> {
   // Mark permanently as deleted
   markQuinielaAsDeleted(id);
   if (typeof window !== 'undefined') {
-    localStorage.setItem(KEYS.INITIALIZED_QUINIELAS, 'true');
+    setRawFlag(KEYS.INITIALIZED_QUINIELAS, 'true');
   }
 
   const current = getQuinielas();
@@ -1395,7 +1486,7 @@ export async function deleteQuiniela(id: string): Promise<QuinielaEntry[]> {
 
 export async function deleteAllQuinielas(): Promise<QuinielaEntry[]> {
   if (typeof window !== 'undefined') {
-    localStorage.setItem(KEYS.INITIALIZED_QUINIELAS, 'true');
+    setRawFlag(KEYS.INITIALIZED_QUINIELAS, 'true');
   }
 
   const current = getQuinielas();
@@ -1416,7 +1507,7 @@ export async function deleteAllQuinielas(): Promise<QuinielaEntry[]> {
 export async function deleteSampleQuinielas(): Promise<QuinielaEntry[]> {
   const sampleIds = ['quiniela-dt-ramirez', 'quiniela-marcos-fan', 'quiniela-laura-academia', 'quiniela-valencia-cf'];
   if (typeof window !== 'undefined') {
-    localStorage.setItem(KEYS.INITIALIZED_QUINIELAS, 'true');
+    setRawFlag(KEYS.INITIALIZED_QUINIELAS, 'true');
   }
 
   sampleIds.forEach(id => markQuinielaAsDeleted(id));
@@ -1589,7 +1680,7 @@ export function subscribeQuinielas(callback: (quinielas: QuinielaEntry[]) => voi
 
         list.sort((a, b) => b.totalPoints - a.totalPoints || b.exactHitsCount - a.exactHitsCount);
         if (typeof window !== 'undefined') {
-          localStorage.setItem(KEYS.INITIALIZED_QUINIELAS, 'true');
+          setRawFlag(KEYS.INITIALIZED_QUINIELAS, 'true');
         }
         setItem(KEYS.QUINIELAS, list, false);
         callback(list);
@@ -1625,7 +1716,7 @@ export async function saveClientWork(item: ClientWorkItem): Promise<ClientWorkIt
     updated = [item, ...current];
   }
   if (typeof window !== 'undefined') {
-    localStorage.setItem(KEYS.INITIALIZED_CLIENT_WORKS, 'true');
+    setRawFlag(KEYS.INITIALIZED_CLIENT_WORKS, 'true');
   }
   setItem(KEYS.CLIENT_WORKS, updated);
 
@@ -1642,7 +1733,7 @@ export async function deleteClientWork(id: string): Promise<ClientWorkItem[]> {
   const current = getClientWorks();
   const updated = current.filter(w => w.id !== id);
   if (typeof window !== 'undefined') {
-    localStorage.setItem(KEYS.INITIALIZED_CLIENT_WORKS, 'true');
+    setRawFlag(KEYS.INITIALIZED_CLIENT_WORKS, 'true');
   }
   setItem(KEYS.CLIENT_WORKS, updated);
 
@@ -1670,7 +1761,7 @@ export function subscribeClientWorks(callback: (items: ClientWorkItem[]) => void
           .map(d => ({ ...d.data(), id: d.id } as ClientWorkItem))
           .filter(w => !deletedIds.includes(w.id));
         if (typeof window !== 'undefined') {
-          localStorage.setItem(KEYS.INITIALIZED_CLIENT_WORKS, 'true');
+          setRawFlag(KEYS.INITIALIZED_CLIENT_WORKS, 'true');
         }
         setItem(KEYS.CLIENT_WORKS, list, false);
         callback(list);
@@ -1711,7 +1802,7 @@ export async function saveTournamentPhoto(photo: TournamentPhoto): Promise<Tourn
   }
 
   if (typeof window !== 'undefined') {
-    localStorage.setItem(KEYS.INITIALIZED_TOURNAMENT_PHOTOS, 'true');
+    setRawFlag(KEYS.INITIALIZED_TOURNAMENT_PHOTOS, 'true');
   }
   setItem(KEYS.TOURNAMENT_PHOTOS, updated);
 
@@ -1728,7 +1819,7 @@ export async function deleteTournamentPhoto(id: string): Promise<TournamentPhoto
   const current = getTournamentPhotos();
   const updated = current.filter(p => p.id !== id);
   if (typeof window !== 'undefined') {
-    localStorage.setItem(KEYS.INITIALIZED_TOURNAMENT_PHOTOS, 'true');
+    setRawFlag(KEYS.INITIALIZED_TOURNAMENT_PHOTOS, 'true');
   }
   setItem(KEYS.TOURNAMENT_PHOTOS, updated);
 
@@ -1802,7 +1893,7 @@ export function subscribeTournamentPhotos(callback: (photos: TournamentPhoto[]) 
           .filter(p => !deletedIds.includes(p.id))
           .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
         if (typeof window !== 'undefined') {
-          localStorage.setItem(KEYS.INITIALIZED_TOURNAMENT_PHOTOS, 'true');
+          setRawFlag(KEYS.INITIALIZED_TOURNAMENT_PHOTOS, 'true');
         }
         setItem(KEYS.TOURNAMENT_PHOTOS, list, false);
         callback(list);
