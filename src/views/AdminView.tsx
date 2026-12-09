@@ -139,22 +139,7 @@ export const DEFAULT_ACADEMY_CATEGORIES: TournamentCategory[] = [
 ];
 
 export const PRESET_MATCH_JORNADAS: string[] = [
-  'Jornada 1',
-  'Jornada 2',
-  'Jornada 3',
-  'Jornada 4',
-  'Jornada 5',
-  'Jornada 6',
-  'Jornada 7',
-  'Jornada 8',
-  'Jornada 9',
-  'Jornada 10',
-  'Jornada 11',
-  'Jornada 12',
-  'Jornada 13',
-  'Jornada 14',
-  'Jornada 15',
-  'Jornada 16',
+  ...Array.from({ length: 25 }, (_, i) => `Jornada ${i + 1}`),
   'Octavos de Final',
   'Cuartos de Final',
   'Semifinales',
@@ -2667,7 +2652,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
               <div>
                 <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5 flex items-center justify-between">
                   <span>Jornada del Torneo: <span className="text-amber-400">*</span></span>
-                  <span className="text-[10px] text-amber-300 font-mono">Para filtro por fechas (1 al 16 + Finales)</span>
+                  <span className="text-[10px] text-amber-300 font-mono">Para filtro por fechas (1 al 25 + Finales)</span>
                 </label>
                 <div className="flex gap-2">
                   <select
@@ -2679,8 +2664,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
                     }}
                     className="flex-1 px-4 py-3 rounded-2xl neu-pressed text-amber-300 font-bold text-xs sm:text-sm border border-[#D4AF37]/50 focus:border-[#D4AF37] focus:outline-none transition-all"
                   >
-                    <optgroup label="Fase Regular (Jornadas 1 a 16)" className="bg-[#12141f] text-slate-400 font-semibold">
-                      {Array.from({ length: 16 }, (_, i) => `Jornada ${i + 1}`).map(j => (
+                    <optgroup label="Fase Regular (Jornadas 1 a 25)" className="bg-[#12141f] text-slate-400 font-semibold">
+                      {Array.from({ length: 25 }, (_, i) => `Jornada ${i + 1}`).map(j => (
                         <option key={j} value={j} className="bg-[#12141f] text-amber-300 font-bold">{j}</option>
                       ))}
                     </optgroup>
