@@ -30,24 +30,27 @@
         "id": { "type": "string", "maxLength": 128 },
         "tournamentName": { "type": "string", "maxLength": 150 },
         "phase": { "type": "string", "maxLength": 100 },
+        "stage": { "type": "string", "maxLength": 100 },
+        "jornada": { "type": "string", "maxLength": 50 },
+        "category": { "type": "string", "maxLength": 100 },
         "date": { "type": "string", "maxLength": 30 },
         "time": { "type": "string", "maxLength": 30 },
         "stadium": { "type": "string", "maxLength": 150 },
         "homeAcademyId": { "type": "string", "maxLength": 128 },
         "homeAcademyName": { "type": "string", "maxLength": 150 },
-        "homeLogo": { "type": "string", "maxLength": 1000 },
+        "homeLogo": { "type": "string", "maxLength": 500000 },
         "homeScore": { "type": "number" },
         "awayAcademyId": { "type": "string", "maxLength": 128 },
         "awayAcademyName": { "type": "string", "maxLength": 150 },
-        "awayLogo": { "type": "string", "maxLength": 1000 },
+        "awayLogo": { "type": "string", "maxLength": 500000 },
         "awayScore": { "type": "number" },
         "status": { "type": "string", "enum": ["upcoming", "live", "finished"] },
         "liveMinute": { "type": "string", "maxLength": 50 },
-        "mvp": { "type": "string", "maxLength": 150 },
-        "summary": { "type": "string", "maxLength": 1000 },
-        "category": { "type": "string", "maxLength": 100 },
-        "stage": { "type": "string", "maxLength": 100 },
-        "referee": { "type": "string", "maxLength": 150 }
+        "mvp": { "type": "string", "maxLength": 200 },
+        "summary": { "type": "string", "maxLength": 2000 },
+        "referee": { "type": "string", "maxLength": 150 },
+        "lineups": { "type": "object" },
+        "events": { "type": "array" }
       },
       "required": ["id", "tournamentName", "phase", "homeAcademyName", "awayAcademyName", "status"]
     },
@@ -62,11 +65,12 @@
         "position": { "type": "string", "enum": ["Portero", "Defensa", "Centrocampista", "Delantero"] },
         "academyId": { "type": "string", "maxLength": 128 },
         "academyName": { "type": "string", "maxLength": 150 },
+        "category": { "type": "string", "maxLength": 100 },
         "goals": { "type": "number" },
         "assists": { "type": "number" },
         "yellowCards": { "type": "number" },
         "redCards": { "type": "number" },
-        "photo": { "type": "string", "maxLength": 1000 },
+        "photo": { "type": "string", "maxLength": 500000 },
         "matchesPlayed": { "type": "number" },
         "mvpCount": { "type": "number" },
         "age": { "type": "number" }
@@ -81,14 +85,11 @@
         "id": { "type": "string", "maxLength": 128 },
         "name": { "type": "string", "maxLength": 150 },
         "acronym": { "type": "string", "maxLength": 20 },
-        "logo": { "type": "string", "maxLength": 1000 },
+        "logo": { "type": "string", "maxLength": 500000 },
         "city": { "type": "string", "maxLength": 100 },
         "coach": { "type": "string", "maxLength": 150 },
         "category": { "type": "string", "maxLength": 100 },
-        "categories": {
-          "type": "array",
-          "items": { "type": "string" }
-        },
+        "categories": { "type": "array" },
         "played": { "type": "number" },
         "won": { "type": "number" },
         "drawn": { "type": "number" },
@@ -97,7 +98,8 @@
         "goalsAgainst": { "type": "number" },
         "points": { "type": "number" },
         "foundationYear": { "type": "string", "maxLength": 20 },
-        "primaryColor": { "type": "string", "maxLength": 50 }
+        "primaryColor": { "type": "string", "maxLength": 50 },
+        "categoryStats": { "type": "object" }
       },
       "required": ["id", "name", "city"]
     },
@@ -107,22 +109,18 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
-        "orderNumber": { "type": "string", "maxLength": 50 },
+        "orderNumber": { "type": "string", "maxLength": 60 },
+        "date": { "type": "string", "maxLength": 60 },
         "customerName": { "type": "string", "maxLength": 150 },
         "customerPhone": { "type": "string", "maxLength": 50 },
         "companyOrTeam": { "type": "string", "maxLength": 150 },
-        "city": { "type": "string", "maxLength": 100 },
-        "productId": { "type": "string", "maxLength": 128 },
-        "productName": { "type": "string", "maxLength": 150 },
-        "productSku": { "type": "string", "maxLength": 50 },
-        "productCategory": { "type": "string", "maxLength": 50 },
-        "quantity": { "type": "number" },
-        "customizationType": { "type": "string", "maxLength": 100 },
+        "items": { "type": "array" },
+        "totalEstimate": { "type": "string", "maxLength": 100 },
+        "status": { "type": "string", "enum": ["pending", "in_production", "shipped", "delivered", "cancelled"] },
         "notes": { "type": "string", "maxLength": 1000 },
-        "createdAt": { "type": "string", "maxLength": 50 },
-        "status": { "type": "string", "enum": ["pending", "in_production", "shipped", "delivered", "cancelled"] }
+        "whatsappMessageSent": { "type": "boolean" }
       },
-      "required": ["id", "customerName", "customerPhone", "quantity", "status"]
+      "required": ["id", "customerName", "customerPhone", "status"]
     },
     "AppSettings": {
       "title": "AppSettings",
@@ -132,10 +130,24 @@
         "id": { "type": "string", "maxLength": 128 },
         "whatsappNumber": { "type": "string", "maxLength": 50 },
         "companyName": { "type": "string", "maxLength": 150 },
+        "tournamentName": { "type": "string", "maxLength": 150 },
         "emailContact": { "type": "string", "maxLength": 150 },
-        "address": { "type": "string", "maxLength": 200 }
+        "address": { "type": "string", "maxLength": 300 },
+        "companyLogoUrl": { "type": "string", "maxLength": 500000 }
       },
       "required": ["whatsappNumber", "companyName"]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized administrator registry record",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "maxLength": 150 },
+        "role": { "type": "string", "enum": ["admin"] },
+        "lastLogin": { "type": "string", "maxLength": 60 },
+        "updatedAt": { "type": "string", "maxLength": 60 }
+      },
+      "required": ["email", "role"]
     },
     "Quiniela": {
       "title": "Quiniela",
@@ -174,6 +186,29 @@
         "userEmail": { "type": "string", "maxLength": 150 }
       },
       "required": ["id", "title", "clientName", "imageUrl"]
+    },
+    "TournamentPhoto": {
+      "title": "TournamentPhoto",
+      "description": "Social gallery photograph from Torneo Elite EMILIATEX",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 200 },
+        "caption": { "type": "string", "maxLength": 2000 },
+        "imageUrl": { "type": "string", "maxLength": 500000 },
+        "thumbnailUrl": { "type": "string", "maxLength": 500000 },
+        "category": { "type": "string", "maxLength": 100 },
+        "jornada": { "type": "string", "maxLength": 100 },
+        "matchId": { "type": "string", "maxLength": 128 },
+        "teamName": { "type": "string", "maxLength": 150 },
+        "academyId": { "type": "string", "maxLength": 128 },
+        "likesCount": { "type": "number" },
+        "likedBy": { "type": "array" },
+        "tags": { "type": "array" },
+        "createdAt": { "type": "string", "maxLength": 60 },
+        "featured": { "type": "boolean" }
+      },
+      "required": ["id", "title", "imageUrl", "category"]
     }
   },
   "firestore": {
@@ -202,7 +237,7 @@
       "description": "App settings readable publicly, writable only by admin."
     },
     "/admins/{adminId}": {
-      "schema": "AppSettings",
+      "schema": "AdminUser",
       "description": "Registered administrator accounts."
     },
     "/quinielas/{quinielaId}": {
@@ -216,6 +251,14 @@
     "/clientWorks/{workId}": {
       "schema": "ClientWork",
       "description": "Alias path for gallery client works. Managed by creator or admin."
+    },
+    "/tournament_photos/{photoId}": {
+      "schema": "TournamentPhoto",
+      "description": "Public social gallery of tournament photos. Managed by admin."
+    },
+    "/tournamentPhotos/{photoId}": {
+      "schema": "TournamentPhoto",
+      "description": "Alias path for tournament photos. Managed by admin."
     }
   }
 }

@@ -31,10 +31,12 @@ import {
   subscribeSettings,
   subscribeQuinielas,
   subscribeClientWorks,
-  subscribeTournamentPhotos
+  subscribeTournamentPhotos,
+  subscribeFirestoreSyncError,
+  clearFirestoreSyncError
 } from './services/storage';
 import { AuthProvider, useAuth } from './services/authContext';
-import { MessageCircle } from 'lucide-react';
+import { MessageCircle, AlertTriangle, X } from 'lucide-react';
 
 function AppContent() {
   const { isAdmin } = useAuth();
@@ -70,6 +72,7 @@ function AppContent() {
   const [clientWorks, setClientWorks] = useState<ClientWorkItem[]>(getClientWorks());
   const [tournamentPhotos, setTournamentPhotos] = useState<TournamentPhoto[]>(getTournamentPhotos());
   const [quoteProduct, setQuoteProduct] = useState<Product | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
 
   // Active selected match object (if any)
   const selectedMatch = matches.find(m => m.id === selectedMatchId) || null;
@@ -117,49 +120,22 @@ function AppContent() {
     };
     window.addEventListener('popstate', handlePopState);
 
-    // Listen to reactive updates from local storage
-    const handleStorageUpdate = (event: Event) => {
-      const customEvent = event as CustomEvent;
-      const key = customEvent.detail?.key;
-      if (key === 'emiliatex_products_v1') {
-        setProducts(getProducts());
-      } else if (key === 'emiliatex_matches_v1') {
-        setMatches(getMatches());
-      } else if (key === 'emiliatex_players_v1') {
-        setPlayers(getPlayers());
-      } else if (key === 'emiliatex_academies_v1') {
-        setAcademies(getAcademies());
-      } else if (key === 'emiliatex_orders_v1') {
-        setOrders(getOrders());
-      } else if (key === 'emiliatex_settings_v1') {
-        setSettings(getSettings());
-      } else if (key === 'emiliatex_quinielas_v1') {
-        setQuinielas(getQuinielas());
-      } else if (key === 'emiliatex_client_works_v1') {
-        setClientWorks(getClientWorks());
-      } else if (key === 'emiliatex_tournament_photos_v1') {
-        setTournamentPhotos(getTournamentPhotos());
-      } else {
-        loadData();
-      }
-    };
-    window.addEventListener('emiliatex_storage_update', handleStorageUpdate);
-
-    // Subscribe only to core lightweight/live data on initial mount
+    // Subscribe to core real-time Firestore collections via onSnapshot
     const unsubProducts = subscribeProducts((prods) => setProducts(prods));
     const unsubMatches = subscribeMatches((m) => setMatches(m));
     const unsubSettings = subscribeSettings((s) => setSettings(s));
+    const unsubSyncErr = subscribeFirestoreSyncError((err) => setSyncError(err));
 
     return () => {
       window.removeEventListener('popstate', handlePopState);
-      window.removeEventListener('emiliatex_storage_update', handleStorageUpdate);
       unsubProducts();
       unsubMatches();
       unsubSettings();
+      unsubSyncErr();
     };
   }, []);
 
-  // Route-scoped lazy fetching/subscriptions so visitors only load collections their view needs
+  // Route-scoped real-time onSnapshot subscriptions so visitors stay live in sync without unnecessary reads
   useEffect(() => {
     const unsubs: Array<() => void> = [];
 
@@ -178,6 +154,8 @@ function AppContent() {
     }
     if (currentPage === 'admin' && isAdmin) {
       unsubs.push(subscribeOrders((o) => setOrders(o)));
+    } else if (!isAdmin) {
+      setOrders([]);
     }
 
     return () => {
@@ -243,6 +221,25 @@ function AppContent() {
 
       {/* Main Content Area - Generous bottom padding on mobile so it clears the Bottom Navigation Dock */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 lg:px-8 pt-4 sm:pt-8 pb-24 md:pb-12">
+        {syncError && (
+          <div
+            role="alert"
+            className="mb-4 flex items-start justify-between gap-3 px-4 py-3 rounded-2xl bg-amber-500/15 border border-amber-400/40 text-amber-200 text-xs sm:text-sm shadow-lg"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <span>{syncError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => clearFirestoreSyncError()}
+              aria-label="Cerrar aviso"
+              className="p-1 rounded-lg hover:bg-white/10 text-amber-300 shrink-0 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
         {selectedMatch ? (
           <motion.div
             key={`match-${selectedMatch.id}`}

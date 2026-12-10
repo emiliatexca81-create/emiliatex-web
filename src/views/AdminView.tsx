@@ -87,7 +87,6 @@ import {
   updateOrderStatus, 
   deleteOrder, 
   saveSettings,
-  resetSampleData,
   seedInitialFirestoreData,
   formatWhatsAppLink,
   deleteAllMatches,
@@ -118,9 +117,7 @@ import {
   normalizeTeamName
 } from '../services/storage';
 import { useAuth, PRIMARY_ADMIN_EMAIL } from '../services/authContext';
-import { doc, setDoc } from 'firebase/firestore';
 import { 
-  db,
   uploadFileToStorage, 
   testStorageConnection, 
   STORAGE_BUCKET,
@@ -506,7 +503,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
         await deleteProduct(id);
         showToast(`Prenda "${name}" eliminada del catálogo`, 'success');
       } else if (type === 'order') {
-        deleteOrder(id);
+        await deleteOrder(id);
         showToast(`Pedido "${name}" eliminado correctamente`, 'success');
       } else if (type === 'quiniela') {
         const updated = await deleteQuiniela(id);
@@ -1098,10 +1095,14 @@ export const AdminView: React.FC<AdminViewProps> = ({
       inStock: true
     };
 
-    await saveProduct(prod);
-    setEditingProductId(null);
-    onRefresh();
-    showToast('¡Prenda guardada con éxito en el catálogo!', 'success');
+    try {
+      await saveProduct(prod);
+      setEditingProductId(null);
+      onRefresh();
+      showToast('¡Prenda guardada con éxito en el catálogo!', 'success');
+    } catch (err: any) {
+      showToast('Error al guardar prenda en Firestore: ' + (err?.message || 'Error de conexión'), 'error');
+    }
   };
 
   const handleSaveMatch = async (e: React.FormEvent) => {
@@ -1197,25 +1198,29 @@ export const AdminView: React.FC<AdminViewProps> = ({
       mvpCount: Number(playerForm.mvpCount) || 0
     };
 
-    await savePlayer(ply);
-    setEditingPlayerId(null);
-    setPlayerForm({
-      name: '',
-      number: 10,
-      position: 'Delantero',
-      category: 'Sub-15',
-      academyId: academies[0]?.id || '',
-      academyName: academies[0]?.name || '',
-      goals: 0,
-      assists: 0,
-      yellowCards: 0,
-      redCards: 0,
-      photo: 'https://images.unsplash.com/photo-1506794778202-cad84cf45f1d?w=300&auto=format&fit=crop&q=80',
-      matchesPlayed: 1,
-      mvpCount: 0
-    });
-    onRefresh();
-    showToast(editingPlayerId ? '¡Jugador actualizado con éxito!' : '¡Jugador registrado con éxito en el torneo!', 'success');
+    try {
+      await savePlayer(ply);
+      setEditingPlayerId(null);
+      setPlayerForm({
+        name: '',
+        number: 10,
+        position: 'Delantero',
+        category: 'Sub-15',
+        academyId: academies[0]?.id || '',
+        academyName: academies[0]?.name || '',
+        goals: 0,
+        assists: 0,
+        yellowCards: 0,
+        redCards: 0,
+        photo: 'https://images.unsplash.com/photo-1506794778202-cad84cf45f1d?w=300&auto=format&fit=crop&q=80',
+        matchesPlayed: 1,
+        mvpCount: 0
+      });
+      onRefresh();
+      showToast(editingPlayerId ? '¡Jugador actualizado con éxito!' : '¡Jugador registrado con éxito en el torneo!', 'success');
+    } catch (err: any) {
+      showToast('Error al guardar jugador en Firestore: ' + (err?.message || 'Error de conexión'), 'error');
+    }
   };
 
   const handleSaveAcademy = async (e: React.FormEvent) => {
@@ -1290,17 +1295,21 @@ export const AdminView: React.FC<AdminViewProps> = ({
   };
 
   const handleSaveConfig = async () => {
-    await saveSettings({
-      ...settings,
-      whatsappNumber: waConfigPhone.trim(),
-      companyLogoUrl: logoConfigUrl.trim() || 'https://firebasestorage.googleapis.com/v0/b/potent-quest-cq6d2.firebasestorage.app/o/WhatsApp%20Image%202026-10-11%20at%202.13.47%20PM.jpeg?alt=media&token=0f9b47e3-b545-40e8-9e68-6164e112868d',
-      companyName: companyNameConfig.trim(),
-      emailContact: emailConfig.trim(),
-      address: addressConfig.trim(),
-    });
-    setShowConfigModal(false);
-    onRefresh();
-    showToast('Configuración institucional y logo oficial guardados con éxito', 'success');
+    try {
+      await saveSettings({
+        ...settings,
+        whatsappNumber: waConfigPhone.trim(),
+        companyLogoUrl: logoConfigUrl.trim() || 'https://firebasestorage.googleapis.com/v0/b/potent-quest-cq6d2.firebasestorage.app/o/WhatsApp%20Image%202026-10-11%20at%202.13.47%20PM.jpeg?alt=media&token=0f9b47e3-b545-40e8-9e68-6164e112868d',
+        companyName: companyNameConfig.trim(),
+        emailContact: emailConfig.trim(),
+        address: addressConfig.trim(),
+      });
+      setShowConfigModal(false);
+      onRefresh();
+      showToast('Configuración institucional y logo oficial guardados con éxito', 'success');
+    } catch (err: any) {
+      showToast('Error al guardar configuración en Firestore: ' + (err?.message || 'Error de conexión'), 'error');
+    }
   };
 
   const handleSaveClientWork = async (e: React.FormEvent) => {
@@ -1539,45 +1548,28 @@ export const AdminView: React.FC<AdminViewProps> = ({
     );
   }
 
-  // If user is logged in with a non-admin account (auto-grant or offer instant activation)
+  // If user is logged in with a non-admin account, block admin access cleanly
   if (currentUser && !isAdmin) {
     return (
-      <div className="max-w-xl mx-auto my-12 p-8 sm:p-10 rounded-3xl border border-[#D4AF37]/40 bg-gradient-to-b from-[#141624] via-[#0d0e15] to-[#0a0a0f] shadow-2xl text-center animate-in fade-in duration-200">
-        <div className="w-16 h-16 mx-auto rounded-2xl bg-[#D4AF37]/20 border border-[#D4AF37]/40 flex items-center justify-center mb-5 text-[#D4AF37]">
-          <Shield className="w-8 h-8" />
+      <div className="max-w-xl mx-auto my-12 p-8 sm:p-10 rounded-3xl border border-red-500/40 bg-gradient-to-b from-[#1a1218] via-[#0d0e15] to-[#0a0a0f] shadow-2xl text-center animate-in fade-in duration-200">
+        <div className="w-16 h-16 mx-auto rounded-2xl bg-red-500/20 border border-red-500/40 flex items-center justify-center mb-5 text-red-400">
+          <Lock className="w-8 h-8" />
         </div>
 
-        <h2 className="text-2xl font-bold text-white font-cinzel mb-2">Bienvenido Administrador</h2>
-        <p className="text-sm text-slate-300 mb-6">
-          Has iniciado sesión con tu cuenta de Firebase: <strong className="text-amber-300 font-mono">{currentUser.email}</strong>.
+        <h2 className="text-2xl font-bold text-white font-cinzel mb-2">Acceso Restringido</h2>
+        <p className="text-sm text-slate-300 mb-3">
+          Has iniciado sesión como <strong className="text-amber-300 font-mono">{currentUser.email}</strong>, pero esta cuenta no tiene permisos de administrador autorizados.
+        </p>
+        <p className="text-xs text-slate-400 mb-6">
+          Solo los administradores verificados del torneo pueden crear, editar o eliminar partidos y registros.
         </p>
 
         <button
-          onClick={async () => {
-            try {
-              const adminDocRef = doc(db, 'admins', currentUser.uid);
-              await setDoc(adminDocRef, {
-                email: currentUser.email,
-                role: 'admin',
-                updatedAt: new Date().toISOString()
-              }, { merge: true });
-              window.location.reload();
-            } catch (err: any) {
-              console.error('Error auto-activating admin:', err);
-              window.location.reload();
-            }
-          }}
-          className="w-full py-3.5 px-6 rounded-2xl neu-btn-gold text-black font-extrabold text-sm tracking-wide shadow-lg mb-3 cursor-pointer"
-        >
-          Entrar al Panel de Control
-        </button>
-
-        <button
           onClick={logout}
-          className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 text-slate-400 hover:text-white font-bold text-xs transition-all cursor-pointer"
+          className="w-full flex items-center justify-center gap-2 py-3.5 px-6 rounded-2xl neu-btn-gold text-black font-extrabold text-sm tracking-wide shadow-lg cursor-pointer"
         >
-          <LogOut className="w-3.5 h-3.5" />
-          <span>Cerrar Sesión</span>
+          <LogOut className="w-4 h-4 text-black" />
+          <span>Cerrar Sesión e Ingresar con Otra Cuenta</span>
         </button>
       </div>
     );

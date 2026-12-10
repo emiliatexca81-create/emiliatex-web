@@ -65,6 +65,20 @@ const AuthContext = createContext<AuthContextType>({
   setAuthError: () => {},
 });
 
+async function verifyIsAdminUser(user: User): Promise<boolean> {
+  const emailLower = user.email?.toLowerCase().trim() || '';
+  if (emailLower === PRIMARY_ADMIN_EMAIL && user.emailVerified) {
+    return true;
+  }
+  try {
+    const adminSnap = await getDoc(doc(db, 'admins', user.uid));
+    return adminSnap.exists() && adminSnap.data()?.role === 'admin';
+  } catch (err) {
+    console.warn('Could not verify admin record in Firestore:', err);
+    return false;
+  }
+}
+
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [isAdmin, setIsAdmin] = useState<boolean>(false);
@@ -77,25 +91,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setAuthError(null);
 
       if (user) {
-        // Any user registered and authenticated in Firebase Authentication for this project is an administrator
-        setIsAdmin(true);
+        const authorized = await verifyIsAdminUser(user);
+        setIsAdmin(authorized);
 
-        // Sync admin document in Firestore once per browser session
-        try {
-          const syncFlag = `emiliatex_admin_synced_${user.uid}`;
-          if (typeof sessionStorage === 'undefined' || sessionStorage.getItem(syncFlag) !== 'true') {
-            const adminDocRef = doc(db, 'admins', user.uid);
-            await setDoc(adminDocRef, {
-              email: user.email,
-              role: 'admin',
-              lastLogin: new Date().toISOString(),
-            }, { merge: true });
-            if (typeof sessionStorage !== 'undefined') {
-              sessionStorage.setItem(syncFlag, 'true');
+        if (!authorized) {
+          setAuthError('Esta cuenta no tiene permisos de administrador autorizados.');
+        } else {
+          // Sync admin document in Firestore once per browser session
+          try {
+            const syncFlag = `emiliatex_admin_synced_${user.uid}`;
+            if (typeof sessionStorage === 'undefined' || sessionStorage.getItem(syncFlag) !== 'true') {
+              const adminDocRef = doc(db, 'admins', user.uid);
+              await setDoc(adminDocRef, {
+                email: user.email || PRIMARY_ADMIN_EMAIL,
+                role: 'admin',
+                lastLogin: new Date().toISOString(),
+              }, { merge: true });
+              if (typeof sessionStorage !== 'undefined') {
+                sessionStorage.setItem(syncFlag, 'true');
+              }
             }
+          } catch (err) {
+            console.warn('Could not sync admin document in Firestore:', err);
           }
-        } catch (err) {
-          console.warn('Could not sync admin document in Firestore:', err);
         }
       } else {
         setIsAdmin(false);
@@ -113,7 +131,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const result = await signInWithPopup(auth, googleProvider);
       if (result.user) {
-        setIsAdmin(true);
+        const authorized = await verifyIsAdminUser(result.user);
+        setIsAdmin(authorized);
+        if (!authorized) {
+          setAuthError('La cuenta seleccionada no está autorizada como administrador de EMILIATEX.');
+        }
       }
     } catch (err: any) {
       console.error('Google Sign In Error:', err);
@@ -130,7 +152,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const result = await signInWithEmailAndPassword(auth, email.trim(), pass);
       if (result.user) {
-        setIsAdmin(true);
+        const authorized = await verifyIsAdminUser(result.user);
+        setIsAdmin(authorized);
+        if (!authorized) {
+          const msg = 'Esta cuenta no tiene permisos de administrador autorizados.';
+          setAuthError(msg);
+          return { success: false, error: msg };
+        }
       }
       return { success: true };
     } catch (err: any) {
@@ -149,7 +177,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const result = await createUserWithEmailAndPassword(auth, email.trim(), pass);
       if (result.user) {
-        setIsAdmin(true);
+        const authorized = await verifyIsAdminUser(result.user);
+        setIsAdmin(authorized);
+        if (!authorized) {
+          const msg = 'Cuenta creada, pero sin permisos de administrador.';
+          setAuthError(msg);
+          return { success: false, error: msg };
+        }
       }
       return { success: true };
     } catch (err: any) {

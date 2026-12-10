@@ -7,13 +7,21 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Startup connection check document
+    match /test/connection {
+      allow get: if true;
+    }
+
     // Helper functions
     function isSignedIn() {
       return request.auth != null;
     }
 
     function isAdmin() {
-      return isSignedIn();
+      return isSignedIn() && (
+        (request.auth.token.email == 'emiliatexca81@gmail.com' && request.auth.token.email_verified == true) ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
     }
 
     function incoming() {
@@ -30,7 +38,13 @@ service cloud.firestore {
 
     // Validations
     function isValidProduct(data) {
-      return data.id is string && data.id.size() <= 128 &&
+      return data.keys().hasAll(['id', 'name', 'category', 'subcategory', 'sku', 'fabricMaterial']) &&
+             data.keys().hasOnly([
+               'id', 'name', 'category', 'subcategory', 'sku', 'description', 'images',
+               'fabricMaterial', 'features', 'sizesAvailable', 'minQuantity', 'priceEstimate',
+               'isFeatured', 'inStock'
+             ]) &&
+             data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
              data.name is string && data.name.size() > 0 && data.name.size() <= 150 &&
              data.category is string && (data.category == 'deportivo' || data.category == 'corporativo') &&
              data.subcategory is string && data.subcategory.size() <= 100 &&
@@ -41,13 +55,20 @@ service cloud.firestore {
              (!('minQuantity' in data) || data.minQuantity is number) &&
              (!('isFeatured' in data) || data.isFeatured is bool) &&
              (!('inStock' in data) || data.inStock is bool) &&
-             (!('images' in data) || (data.images is list && data.images.size() <= 10)) &&
-             (!('features' in data) || (data.features is list && data.features.size() <= 20)) &&
-             (!('sizesAvailable' in data) || (data.sizesAvailable is list && data.sizesAvailable.size() <= 20));
+             (!('images' in data) || (data.images is list && data.images.size() <= 10 && (data.images.size() == 0 || data.images[0] is string))) &&
+             (!('features' in data) || (data.features is list && data.features.size() <= 20 && (data.features.size() == 0 || data.features[0] is string))) &&
+             (!('sizesAvailable' in data) || (data.sizesAvailable is list && data.sizesAvailable.size() <= 20 && (data.sizesAvailable.size() == 0 || data.sizesAvailable[0] is string)));
     }
 
     function isValidMatch(data) {
-      return data.id is string && data.id.size() <= 128 &&
+      return data.keys().hasAll(['id', 'tournamentName', 'phase', 'homeAcademyName', 'awayAcademyName', 'status']) &&
+             data.keys().hasOnly([
+               'id', 'tournamentName', 'phase', 'stage', 'jornada', 'category', 'date', 'time',
+               'stadium', 'homeAcademyId', 'homeAcademyName', 'homeLogo', 'homeScore',
+               'awayAcademyId', 'awayAcademyName', 'awayLogo', 'awayScore', 'status',
+               'liveMinute', 'mvp', 'summary', 'referee', 'lineups', 'events'
+             ]) &&
+             data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
              data.tournamentName is string && data.tournamentName.size() <= 150 &&
              data.phase is string && data.phase.size() <= 100 &&
              data.homeAcademyName is string && data.homeAcademyName.size() <= 150 &&
@@ -69,12 +90,18 @@ service cloud.firestore {
              (!('summary' in data) || (data.summary is string && data.summary.size() <= 2000)) &&
              (!('referee' in data) || (data.referee is string && data.referee.size() <= 150)) &&
              (!('lineups' in data) || data.lineups is map) &&
-             (!('events' in data) || data.events is list) &&
+             (!('events' in data) || (data.events is list && data.events.size() <= 200)) &&
              (!('jornada' in data) || data.jornada is number || (data.jornada is string && data.jornada.size() <= 50));
     }
 
     function isValidPlayer(data) {
-      return data.id is string && data.id.size() <= 128 &&
+      return data.keys().hasAll(['id', 'name', 'academyName', 'position']) &&
+             data.keys().hasOnly([
+               'id', 'name', 'number', 'position', 'academyId', 'academyName', 'category',
+               'goals', 'assists', 'yellowCards', 'redCards', 'photo', 'matchesPlayed',
+               'mvpCount', 'age'
+             ]) &&
+             data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
              data.name is string && data.name.size() > 0 && data.name.size() <= 150 &&
              data.academyName is string && data.academyName.size() <= 150 &&
              data.position is string && (data.position == 'Portero' || data.position == 'Defensa' || data.position == 'Centrocampista' || data.position == 'Delantero') &&
@@ -92,14 +119,20 @@ service cloud.firestore {
     }
 
     function isValidAcademy(data) {
-      return data.id is string && data.id.size() <= 128 &&
+      return data.keys().hasAll(['id', 'name', 'city']) &&
+             data.keys().hasOnly([
+               'id', 'name', 'acronym', 'logo', 'city', 'coach', 'category', 'categories',
+               'played', 'won', 'drawn', 'lost', 'goalsFor', 'goalsAgainst', 'points',
+               'foundationYear', 'primaryColor', 'categoryStats'
+             ]) &&
+             data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
              data.name is string && data.name.size() > 0 && data.name.size() <= 150 &&
              data.city is string && data.city.size() <= 100 &&
              (!('logo' in data) || (data.logo is string && data.logo.size() <= 500000)) &&
              (!('acronym' in data) || (data.acronym is string && data.acronym.size() <= 20)) &&
              (!('coach' in data) || (data.coach is string && data.coach.size() <= 150)) &&
              (!('category' in data) || (data.category is string && data.category.size() <= 100)) &&
-             (!('categories' in data) || (data.categories is list && data.categories.size() <= 20)) &&
+             (!('categories' in data) || (data.categories is list && data.categories.size() <= 20 && (data.categories.size() == 0 || data.categories[0] is string))) &&
              (!('played' in data) || data.played is number) &&
              (!('won' in data) || data.won is number) &&
              (!('drawn' in data) || data.drawn is number) &&
@@ -108,15 +141,22 @@ service cloud.firestore {
              (!('goalsAgainst' in data) || data.goalsAgainst is number) &&
              (!('points' in data) || data.points is number) &&
              (!('foundationYear' in data) || (data.foundationYear is string && data.foundationYear.size() <= 20)) &&
-             (!('primaryColor' in data) || (data.primaryColor is string && data.primaryColor.size() <= 50));
+             (!('primaryColor' in data) || (data.primaryColor is string && data.primaryColor.size() <= 50)) &&
+             (!('categoryStats' in data) || data.categoryStats is map);
     }
 
     function isValidOrder(data) {
-      return data.id is string && data.id.size() <= 128 &&
+      return data.keys().hasAll(['id', 'customerName', 'customerPhone', 'status']) &&
+             data.keys().hasOnly([
+               'id', 'orderNumber', 'date', 'customerName', 'customerPhone', 'companyOrTeam',
+               'items', 'totalEstimate', 'status', 'notes', 'whatsappMessageSent'
+             ]) &&
+             data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
              data.customerName is string && data.customerName.size() > 0 && data.customerName.size() <= 150 &&
              data.customerPhone is string && data.customerPhone.size() > 0 && data.customerPhone.size() <= 50 &&
              data.status is string && (data.status == 'pending' || data.status == 'in_production' || data.status == 'shipped' || data.status == 'delivered' || data.status == 'cancelled') &&
              (!('orderNumber' in data) || (data.orderNumber is string && data.orderNumber.size() <= 60)) &&
+             (!('date' in data) || (data.date is string && data.date.size() <= 60)) &&
              (!('companyOrTeam' in data) || (data.companyOrTeam is string && data.companyOrTeam.size() <= 150)) &&
              (!('totalEstimate' in data) || (data.totalEstimate is string && data.totalEstimate.size() <= 100)) &&
              (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000)) &&
@@ -125,21 +165,53 @@ service cloud.firestore {
     }
 
     function isValidSettings(data) {
-      return (!('whatsappNumber' in data) || (data.whatsappNumber is string && data.whatsappNumber.size() <= 50)) &&
-             (!('companyName' in data) || (data.companyName is string && data.companyName.size() <= 150));
+      return data.keys().hasOnly([
+               'id', 'whatsappNumber', 'companyName', 'tournamentName', 'emailContact',
+               'address', 'companyLogoUrl'
+             ]) &&
+             (!('id' in data) || (data.id is string && data.id.size() <= 128)) &&
+             (!('whatsappNumber' in data) || (data.whatsappNumber is string && data.whatsappNumber.size() <= 50)) &&
+             (!('companyName' in data) || (data.companyName is string && data.companyName.size() <= 150)) &&
+             (!('tournamentName' in data) || (data.tournamentName is string && data.tournamentName.size() <= 150)) &&
+             (!('emailContact' in data) || (data.emailContact is string && data.emailContact.size() <= 150)) &&
+             (!('address' in data) || (data.address is string && data.address.size() <= 300)) &&
+             (!('companyLogoUrl' in data) || (data.companyLogoUrl is string && data.companyLogoUrl.size() <= 500000));
+    }
+
+    function isValidAdminUser(data) {
+      return data.keys().hasAll(['email', 'role']) &&
+             data.keys().hasOnly(['email', 'role', 'lastLogin', 'updatedAt']) &&
+             data.email is string && data.email.size() > 0 && data.email.size() <= 150 &&
+             data.role == 'admin' &&
+             (!('lastLogin' in data) || (data.lastLogin is string && data.lastLogin.size() <= 60)) &&
+             (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 60));
     }
 
     function isValidQuiniela(data) {
-      return data.id is string && data.id.size() <= 128 &&
+      return data.keys().hasAll(['id', 'userName']) &&
+             data.keys().hasOnly([
+               'id', 'userName', 'userPhone', 'userEmail', 'totalPoints',
+               'exactHitsCount', 'outcomeHitsCount', 'predictions', 'createdAt', 'updatedAt'
+             ]) &&
+             data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
              data.userName is string && data.userName.size() > 0 && data.userName.size() <= 100 &&
              (!('userPhone' in data) || (data.userPhone is string && data.userPhone.size() <= 50)) &&
              (!('userEmail' in data) || (data.userEmail is string && data.userEmail.size() <= 100)) &&
              (!('totalPoints' in data) || data.totalPoints is number) &&
-             (!('predictions' in data) || data.predictions is map);
+             (!('exactHitsCount' in data) || data.exactHitsCount is number) &&
+             (!('outcomeHitsCount' in data) || data.outcomeHitsCount is number) &&
+             (!('predictions' in data) || data.predictions is map) &&
+             (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 60)) &&
+             (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 60));
     }
 
     function isValidClientWork(data) {
-      return data.id is string && data.id.size() <= 128 &&
+      return data.keys().hasAll(['id', 'title', 'clientName', 'imageUrl']) &&
+             data.keys().hasOnly([
+               'id', 'title', 'clientName', 'category', 'imageUrl', 'yearOrDate',
+               'description', 'technique', 'tags', 'featured', 'userId', 'userEmail'
+             ]) &&
+             data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
              data.title is string && data.title.size() > 0 && data.title.size() <= 200 &&
              data.clientName is string && data.clientName.size() > 0 && data.clientName.size() <= 150 &&
              data.imageUrl is string && data.imageUrl.size() > 0 && data.imageUrl.size() <= 500000 &&
@@ -147,7 +219,7 @@ service cloud.firestore {
              (!('description' in data) || (data.description is string && data.description.size() <= 3000)) &&
              (!('yearOrDate' in data) || (data.yearOrDate is string && data.yearOrDate.size() <= 50)) &&
              (!('technique' in data) || (data.technique is string && data.technique.size() <= 200)) &&
-             (!('tags' in data) || (data.tags is list && data.tags.size() <= 30)) &&
+             (!('tags' in data) || (data.tags is list && data.tags.size() <= 30 && (data.tags.size() == 0 || data.tags[0] is string))) &&
              (!('featured' in data) || data.featured is bool) &&
              (!('userId' in data) || (data.userId is string && data.userId.size() <= 128)) &&
              (!('userEmail' in data) || (data.userEmail is string && data.userEmail.size() <= 150));
@@ -156,74 +228,22 @@ service cloud.firestore {
     function isWorkOwner(data) {
       return isSignedIn() && (
         (('userId' in data) && data.userId == request.auth.uid) ||
-        (('userEmail' in data) && request.auth.token.email != null && data.userEmail == request.auth.token.email) ||
+        (('userEmail' in data) && request.auth.token.email != null && request.auth.token.email_verified == true && data.userEmail == request.auth.token.email) ||
         isAdmin()
       );
     }
 
-    // 1. Products - Public read, Admin write
-    match /products/{productId} {
-      allow read: if true;
-      allow create: if isAdmin() && isValidId(productId) && isValidProduct(incoming());
-      allow update: if isAdmin() && isValidId(productId) && isValidProduct(incoming());
-      allow delete: if isAdmin() && isValidId(productId);
-    }
-
-    // 2. Matches - Public read, Admin write
-    match /matches/{matchId} {
-      allow read: if true;
-      allow create: if isAdmin() && isValidId(matchId) && isValidMatch(incoming());
-      allow update: if isAdmin() && isValidId(matchId) && isValidMatch(incoming());
-      allow delete: if isAdmin() && isValidId(matchId);
-    }
-
-    // 3. Players - Public read, Admin write
-    match /players/{playerId} {
-      allow read: if true;
-      allow create: if isAdmin() && isValidId(playerId) && isValidPlayer(incoming());
-      allow update: if isAdmin() && isValidId(playerId) && isValidPlayer(incoming());
-      allow delete: if isAdmin() && isValidId(playerId);
-    }
-
-    // 4. Academies - Public read, Admin write
-    match /academies/{academyId} {
-      allow read: if true;
-      allow create: if isAdmin() && isValidId(academyId) && isValidAcademy(incoming());
-      allow update: if isAdmin() && isValidId(academyId) && isValidAcademy(incoming());
-      allow delete: if isAdmin() && isValidId(academyId);
-    }
-
-    // 5. Orders - Public create, Admin read/update/delete
-    match /orders/{orderId} {
-      allow read: if isAdmin();
-      allow create: if isValidId(orderId) && isValidOrder(incoming());
-      allow update: if isAdmin() && isValidId(orderId) && isValidOrder(incoming());
-      allow delete: if isAdmin() && isValidId(orderId);
-    }
-
-    // 6. Settings - Public read, Admin write
-    match /settings/{settingId} {
-      allow read: if true;
-      allow write: if isAdmin() && isValidId(settingId) && isValidSettings(incoming());
-    }
-
-    // 7. Admins - Admin only
-    match /admins/{adminId} {
-      allow read, write: if isAdmin() && isValidId(adminId);
-    }
-
-    // 8. Quinielas - Public read, Public create and update, Admin delete
-    match /quinielas/{quinielaId} {
-      allow read: if true;
-      allow create: if isValidId(quinielaId) && isValidQuiniela(incoming());
-      allow update: if isValidId(quinielaId) && isValidQuiniela(incoming());
-      allow delete: if isAdmin() && isValidId(quinielaId);
-    }
-
     function isValidTournamentPhoto(data) {
-      return data.id is string && data.id.size() <= 128 &&
+      return data.keys().hasAll(['id', 'title', 'imageUrl']) &&
+             data.keys().hasOnly([
+               'id', 'title', 'caption', 'imageUrl', 'thumbnailUrl', 'category', 'jornada',
+               'matchId', 'teamName', 'academyId', 'likesCount', 'likedBy', 'tags',
+               'createdAt', 'featured'
+             ]) &&
+             data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
              data.title is string && data.title.size() > 0 && data.title.size() <= 200 &&
              data.imageUrl is string && data.imageUrl.size() > 0 && data.imageUrl.size() <= 500000 &&
+             (!('thumbnailUrl' in data) || (data.thumbnailUrl is string && data.thumbnailUrl.size() <= 500000)) &&
              (!('caption' in data) || (data.caption is string && data.caption.size() <= 2000)) &&
              (!('category' in data) || (data.category is string && data.category.size() <= 100)) &&
              (!('jornada' in data) || (data.jornada is string && data.jornada.size() <= 100)) &&
@@ -231,39 +251,130 @@ service cloud.firestore {
              (!('academyId' in data) || (data.academyId is string && data.academyId.size() <= 128)) &&
              (!('matchId' in data) || (data.matchId is string && data.matchId.size() <= 128)) &&
              (!('likesCount' in data) || data.likesCount is number) &&
-             (!('tags' in data) || (data.tags is list && data.tags.size() <= 30)) &&
+             (!('likedBy' in data) || (data.likedBy is list && data.likedBy.size() <= 500 && (data.likedBy.size() == 0 || data.likedBy[0] is string))) &&
+             (!('tags' in data) || (data.tags is list && data.tags.size() <= 30 && (data.tags.size() == 0 || data.tags[0] is string))) &&
              (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 60)) &&
              (!('featured' in data) || data.featured is bool);
     }
 
+    // 1. Products - Public read, Admin write
+    match /products/{productId} {
+      allow get: if isValidId(productId);
+      allow list: if true;
+      allow create: if isAdmin() && isValidId(productId) && isValidProduct(incoming());
+      allow update: if isAdmin() && isValidId(productId) && isValidProduct(incoming());
+      allow delete: if isAdmin() && isValidId(productId);
+    }
+
+    // 2. Matches - Public read, Admin write
+    match /matches/{matchId} {
+      allow get: if isValidId(matchId);
+      allow list: if true;
+      allow create: if isAdmin() && isValidId(matchId) && isValidMatch(incoming());
+      allow update: if isAdmin() && isValidId(matchId) && isValidMatch(incoming());
+      allow delete: if isAdmin() && isValidId(matchId);
+    }
+
+    // 3. Players - Public read, Admin write
+    match /players/{playerId} {
+      allow get: if isValidId(playerId);
+      allow list: if true;
+      allow create: if isAdmin() && isValidId(playerId) && isValidPlayer(incoming());
+      allow update: if isAdmin() && isValidId(playerId) && isValidPlayer(incoming());
+      allow delete: if isAdmin() && isValidId(playerId);
+    }
+
+    // 4. Academies - Public read, Admin write
+    match /academies/{academyId} {
+      allow get: if isValidId(academyId);
+      allow list: if true;
+      allow create: if isAdmin() && isValidId(academyId) && isValidAcademy(incoming());
+      allow update: if isAdmin() && isValidId(academyId) && isValidAcademy(incoming());
+      allow delete: if isAdmin() && isValidId(academyId);
+    }
+
+    // 5. Orders - Public create (pending only), Admin read/update/delete
+    match /orders/{orderId} {
+      allow get: if isAdmin() && isValidId(orderId);
+      allow list: if isAdmin();
+      allow create: if isValidId(orderId) && isValidOrder(incoming()) && incoming().status == 'pending';
+      allow update: if isAdmin() && isValidId(orderId) && isValidOrder(incoming());
+      allow delete: if isAdmin() && isValidId(orderId);
+    }
+
+    // 6. Settings - Public read, Admin write
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId);
+      allow list: if true;
+      allow create: if isAdmin() && isValidId(settingId) && isValidSettings(incoming());
+      allow update: if isAdmin() && isValidId(settingId) && isValidSettings(incoming());
+      allow delete: if isAdmin() && isValidId(settingId);
+    }
+
+    // 7. Admins - Owner read or Admin read/write
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && (request.auth.uid == adminId || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(adminId) && isValidAdminUser(incoming());
+      allow update: if isAdmin() && isValidId(adminId) && isValidAdminUser(incoming());
+      allow delete: if isAdmin() && isValidId(adminId) && adminId != request.auth.uid;
+    }
+
+    // 8. Quinielas - Public read, Public create and prediction update, Admin delete
+    match /quinielas/{quinielaId} {
+      allow get: if isValidId(quinielaId);
+      allow list: if true;
+      allow create: if isValidId(quinielaId) && isValidQuiniela(incoming());
+      allow update: if isValidId(quinielaId) && isValidQuiniela(incoming()) && (
+        isAdmin() ||
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'predictions', 'totalPoints', 'exactHitsCount', 'outcomeHitsCount',
+          'updatedAt', 'userName', 'userPhone', 'userEmail'
+        ])
+      );
+      allow delete: if isAdmin() && isValidId(quinielaId);
+    }
+
     // 9. Client Works (Gallery) - Public read, Owner or Admin update/delete
     match /client_works/{workId} {
-      allow read: if true;
-      allow create: if isSignedIn() && isValidId(workId) && isValidClientWork(incoming());
-      allow update: if isWorkOwner(existing()) && isValidId(workId) && isValidClientWork(incoming());
-      allow delete: if isWorkOwner(existing()) && isValidId(workId);
+      allow get: if isValidId(workId);
+      allow list: if true;
+      allow create: if isSignedIn() && isValidId(workId) && isValidClientWork(incoming()) &&
+                       (isAdmin() || (!('userId' in incoming()) || incoming().userId == request.auth.uid));
+      allow update: if isSignedIn() && isValidId(workId) && isValidClientWork(incoming()) && isWorkOwner(existing());
+      allow delete: if isSignedIn() && isValidId(workId) && isWorkOwner(existing());
     }
 
     // 10. Client Works alias (clientWorks)
     match /clientWorks/{workId} {
-      allow read: if true;
-      allow create: if isSignedIn() && isValidId(workId) && isValidClientWork(incoming());
-      allow update: if isWorkOwner(existing()) && isValidId(workId) && isValidClientWork(incoming());
-      allow delete: if isWorkOwner(existing()) && isValidId(workId);
+      allow get: if isValidId(workId);
+      allow list: if true;
+      allow create: if isSignedIn() && isValidId(workId) && isValidClientWork(incoming()) &&
+                       (isAdmin() || (!('userId' in incoming()) || incoming().userId == request.auth.uid));
+      allow update: if isSignedIn() && isValidId(workId) && isValidClientWork(incoming()) && isWorkOwner(existing());
+      allow delete: if isSignedIn() && isValidId(workId) && isWorkOwner(existing());
     }
 
     // 11. Tournament Photos (Social Gallery) - Public read, Admin write, Public likes
     match /tournament_photos/{photoId} {
-      allow read: if true;
+      allow get: if isValidId(photoId);
+      allow list: if true;
       allow create: if isAdmin() && isValidId(photoId) && isValidTournamentPhoto(incoming());
-      allow update: if (isAdmin() || (isValidTournamentPhoto(incoming()) && incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'likedBy']))) && isValidId(photoId);
+      allow update: if isValidId(photoId) && isValidTournamentPhoto(incoming()) && (
+        isAdmin() ||
+        incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'likedBy'])
+      );
       allow delete: if isAdmin() && isValidId(photoId);
     }
 
     match /tournamentPhotos/{photoId} {
-      allow read: if true;
+      allow get: if isValidId(photoId);
+      allow list: if true;
       allow create: if isAdmin() && isValidId(photoId) && isValidTournamentPhoto(incoming());
-      allow update: if (isAdmin() || (isValidTournamentPhoto(incoming()) && incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'likedBy']))) && isValidId(photoId);
+      allow update: if isValidId(photoId) && isValidTournamentPhoto(incoming()) && (
+        isAdmin() ||
+        incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'likedBy'])
+      );
       allow delete: if isAdmin() && isValidId(photoId);
     }
   }
