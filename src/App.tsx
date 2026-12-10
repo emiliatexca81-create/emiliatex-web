@@ -31,12 +31,10 @@ import {
   subscribeSettings,
   subscribeQuinielas,
   subscribeClientWorks,
-  subscribeTournamentPhotos,
-  subscribeFirestoreSyncError,
-  clearFirestoreSyncError
+  subscribeTournamentPhotos
 } from './services/storage';
 import { AuthProvider, useAuth } from './services/authContext';
-import { MessageCircle, AlertTriangle, X } from 'lucide-react';
+import { MessageCircle } from 'lucide-react';
 
 function AppContent() {
   const { isAdmin } = useAuth();
@@ -72,7 +70,7 @@ function AppContent() {
   const [clientWorks, setClientWorks] = useState<ClientWorkItem[]>(getClientWorks());
   const [tournamentPhotos, setTournamentPhotos] = useState<TournamentPhoto[]>(getTournamentPhotos());
   const [quoteProduct, setQuoteProduct] = useState<Product | null>(null);
-  const [syncError, setSyncError] = useState<string | null>(null);
+  const lazySubsRef = React.useRef<Map<string, () => void>>(new Map());
 
   // Active selected match object (if any)
   const selectedMatch = matches.find(m => m.id === selectedMatchId) || null;
@@ -124,43 +122,50 @@ function AppContent() {
     const unsubProducts = subscribeProducts((prods) => setProducts(prods));
     const unsubMatches = subscribeMatches((m) => setMatches(m));
     const unsubSettings = subscribeSettings((s) => setSettings(s));
-    const unsubSyncErr = subscribeFirestoreSyncError((err) => setSyncError(err));
 
     return () => {
       window.removeEventListener('popstate', handlePopState);
       unsubProducts();
       unsubMatches();
       unsubSettings();
-      unsubSyncErr();
+      lazySubsRef.current.forEach(unsub => unsub());
+      lazySubsRef.current.clear();
     };
   }, []);
 
-  // Route-scoped real-time onSnapshot subscriptions so visitors stay live in sync without unnecessary reads
+  // Activate route-needed onSnapshot listeners once per session without tearing down & re-downloading on navigation
   useEffect(() => {
-    const unsubs: Array<() => void> = [];
+    const subs = lazySubsRef.current;
 
-    if (currentPage === 'home' || currentPage === 'gallery' || currentPage === 'admin') {
-      unsubs.push(subscribeClientWorks((works) => setClientWorks(works)));
+    if ((currentPage === 'home' || currentPage === 'gallery' || currentPage === 'admin') && !subs.has('client_works')) {
+      subs.set('client_works', subscribeClientWorks((works) => setClientWorks(works)));
     }
-    if (currentPage === 'gallery' || currentPage === 'tournament' || currentPage === 'admin') {
-      unsubs.push(subscribeTournamentPhotos((photos) => setTournamentPhotos(photos)));
+    if ((currentPage === 'gallery' || currentPage === 'tournament' || currentPage === 'admin') && !subs.has('tournament_photos')) {
+      subs.set('tournament_photos', subscribeTournamentPhotos((photos) => setTournamentPhotos(photos)));
     }
     if (currentPage === 'tournament' || currentPage === 'admin' || Boolean(selectedMatchId)) {
-      unsubs.push(subscribeAcademies((a) => setAcademies(a)));
-      unsubs.push(subscribePlayers((p) => setPlayers(p)));
+      if (!subs.has('academies')) {
+        subs.set('academies', subscribeAcademies((a) => setAcademies(a)));
+      }
+      if (!subs.has('players')) {
+        subs.set('players', subscribePlayers((p) => setPlayers(p)));
+      }
     }
-    if (currentPage === 'quiniela' || currentPage === 'admin') {
-      unsubs.push(subscribeQuinielas((q) => setQuinielas(q)));
+    if ((currentPage === 'quiniela' || currentPage === 'admin') && !subs.has('quinielas')) {
+      subs.set('quinielas', subscribeQuinielas((q) => setQuinielas(q)));
     }
     if (currentPage === 'admin' && isAdmin) {
-      unsubs.push(subscribeOrders((o) => setOrders(o)));
+      if (!subs.has('orders')) {
+        subs.set('orders', subscribeOrders((o) => setOrders(o)));
+      }
     } else if (!isAdmin) {
+      const existingOrdersUnsub = subs.get('orders');
+      if (existingOrdersUnsub) {
+        existingOrdersUnsub();
+        subs.delete('orders');
+      }
       setOrders([]);
     }
-
-    return () => {
-      unsubs.forEach(unsub => unsub());
-    };
   }, [currentPage, selectedMatchId, isAdmin]);
 
   const handleNavigate = (page: NavPage) => {
@@ -221,25 +226,6 @@ function AppContent() {
 
       {/* Main Content Area - Generous bottom padding on mobile so it clears the Bottom Navigation Dock */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 lg:px-8 pt-4 sm:pt-8 pb-24 md:pb-12">
-        {syncError && (
-          <div
-            role="alert"
-            className="mb-4 flex items-start justify-between gap-3 px-4 py-3 rounded-2xl bg-amber-500/15 border border-amber-400/40 text-amber-200 text-xs sm:text-sm shadow-lg"
-          >
-            <div className="flex items-start gap-2.5">
-              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-              <span>{syncError}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => clearFirestoreSyncError()}
-              aria-label="Cerrar aviso"
-              className="p-1 rounded-lg hover:bg-white/10 text-amber-300 shrink-0 cursor-pointer"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        )}
         {selectedMatch ? (
           <motion.div
             key={`match-${selectedMatch.id}`}

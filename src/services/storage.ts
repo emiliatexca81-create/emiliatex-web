@@ -8,7 +8,8 @@ import {
   updateDoc, 
   onSnapshot,
   query,
-  limit
+  limit,
+  Query
 } from 'firebase/firestore';
 import { db, auth, handleFirestoreError, OperationType } from './firebase';
 import { 
@@ -50,10 +51,11 @@ const KEYS = {
   LIKED_TOURNAMENT_PHOTO_IDS: 'emiliatex_liked_tournament_photo_ids_v1',
 };
 
-// In-memory primary cache backed 100% by Firestore onSnapshot (zero localStorage for tournament/cloud data)
+// In-memory primary cache backed 100% by Firestore (zero localStorage for tournament/cloud data)
 const memoryCache = new Map<string, unknown>();
 const collectionSubscribers = new Map<string, Set<(data: any) => void>>();
 const activeSnapshots = new Map<string, { unsub: () => void; refCount: number }>();
+const inFlightFetches = new Map<string, Promise<unknown>>();
 
 // Live Firestore sync error reporting (e.g. QuotaExceeded / Network / Permission issues)
 let lastSyncError: string | null = null;
@@ -204,6 +206,48 @@ function subscribeSharedSnapshot<T>(
   };
 }
 
+// One-time per-session bounded fetch for heavy/semi-static collections (products, players, galleries)
+// Admin mutations still push updates immediately via setMemoryCollection -> notifyCollectionSubscribers
+function subscribeSessionCached<T>(
+  key: string,
+  firestoreQuery: Query,
+  transformDocs: (docs: any[]) => T,
+  getCurrent: () => T,
+  callback: (data: T) => void
+): () => void {
+  const unreg = registerCollectionSubscriber(key, callback);
+
+  if (memoryCache.has(key)) {
+    callback(getCurrent());
+    return unreg;
+  }
+
+  let fetchPromise = inFlightFetches.get(key);
+  if (!fetchPromise) {
+    fetchPromise = getDocs(firestoreQuery)
+      .then((snapshot) => {
+        clearFirestoreSyncError();
+        const result = transformDocs(snapshot.docs);
+        setMemoryCollection(key, result, false);
+        notifyCollectionSubscribers(key, result);
+        return result;
+      })
+      .catch((error) => {
+        console.warn(`${key} fetch notice:`, error?.message || error);
+        reportFirestoreSyncError(error, key);
+        const current = getCurrent();
+        notifyCollectionSubscribers(key, current);
+        return current;
+      })
+      .finally(() => {
+        inFlightFetches.delete(key);
+      });
+    inFlightFetches.set(key, fetchPromise);
+  }
+
+  return unreg;
+}
+
 // Recursively remove undefined fields so Firestore doesn't reject document writes
 export function cleanFirestoreData<T>(obj: T): any {
   if (obj === null || obj === undefined) {
@@ -264,19 +308,10 @@ export async function deleteProduct(id: string): Promise<Product[]> {
 }
 
 export function subscribeProducts(callback: (products: Product[]) => void): () => void {
-  return subscribeSharedSnapshot<Product[]>(
+  return subscribeSessionCached<Product[]>(
     KEYS.PRODUCTS,
-    (emit) =>
-      onSnapshot(
-        query(collection(db, 'products'), limit(100)),
-        (snapshot) => {
-          emit(snapshot.docs.map(d => ({ ...d.data(), id: d.id } as Product)));
-        },
-        (error) => {
-          console.warn('Products subscription notice:', error.message);
-          reportFirestoreSyncError(error, 'products');
-        }
-      ),
+    query(collection(db, 'products'), limit(100)),
+    (docs) => docs.map(d => ({ ...d.data(), id: d.id } as Product)),
     getProducts,
     callback
   );
@@ -303,6 +338,18 @@ export function getMatchJornada(match: TournamentMatch): string {
   return 'Jornada 1';
 }
 
+function getJornadaSortWeight(label: string): number {
+  const num = parseInt(label.replace(/[^0-9]/g, ''), 10);
+  if (!isNaN(num)) return num;
+  const lower = label.toLowerCase();
+  if (lower.includes('octavos')) return 1000;
+  if (lower.includes('cuartos')) return 1001;
+  if (lower.includes('semifinal')) return 1002;
+  if (lower.includes('gran final') || lower === 'final') return 1003;
+  if (lower.includes('fase final')) return 1004;
+  return 500;
+}
+
 export function getAvailableJornadas(matches: TournamentMatch[]): string[] {
   if (!matches || matches.length === 0) return ['Jornada 1'];
 
@@ -312,11 +359,9 @@ export function getAvailableJornadas(matches: TournamentMatch[]): string[] {
   }
 
   return Array.from(set).sort((a, b) => {
-    const numA = parseInt(a.replace(/[^0-9]/g, ''), 10);
-    const numB = parseInt(b.replace(/[^0-9]/g, ''), 10);
-    if (!isNaN(numA) && !isNaN(numB)) {
-      return numA - numB;
-    }
+    const weightA = getJornadaSortWeight(a);
+    const weightB = getJornadaSortWeight(b);
+    if (weightA !== weightB) return weightA - weightB;
     return a.localeCompare(b);
   });
 }
@@ -325,11 +370,18 @@ export function getActiveOrLatestJornada(matches: TournamentMatch[]): string {
   const jornadas = getAvailableJornadas(matches);
   if (jornadas.length === 0) return 'Jornada 1';
 
-  const liveMatch = matches.find(m => m.status === 'live');
-  if (liveMatch) return getMatchJornada(liveMatch);
+  // Check from newest/highest matchday down so every computer lands on the same active matchday
+  const jornadasDesc = [...jornadas].reverse();
 
-  const upcomingMatch = matches.find(m => m.status === 'upcoming');
-  if (upcomingMatch) return getMatchJornada(upcomingMatch);
+  const liveJornada = jornadasDesc.find(j =>
+    matches.some(m => getMatchJornada(m) === j && m.status === 'live')
+  );
+  if (liveJornada) return liveJornada;
+
+  const upcomingJornada = jornadasDesc.find(j =>
+    matches.some(m => getMatchJornada(m) === j && m.status === 'upcoming')
+  );
+  if (upcomingJornada) return upcomingJornada;
 
   return jornadas[jornadas.length - 1];
 }
@@ -403,7 +455,7 @@ export function subscribeMatches(callback: (matches: TournamentMatch[]) => void)
     KEYS.MATCHES,
     (emit) =>
       onSnapshot(
-        query(collection(db, 'matches'), limit(400)),
+        query(collection(db, 'matches'), limit(1200)),
         (snapshot) => {
           emit(snapshot.docs.map(d => ({ ...d.data(), id: d.id } as TournamentMatch)));
         },
@@ -452,19 +504,10 @@ export async function deletePlayer(id: string): Promise<Player[]> {
 }
 
 export function subscribePlayers(callback: (players: Player[]) => void): () => void {
-  return subscribeSharedSnapshot<Player[]>(
+  return subscribeSessionCached<Player[]>(
     KEYS.PLAYERS,
-    (emit) =>
-      onSnapshot(
-        query(collection(db, 'players'), limit(500)),
-        (snapshot) => {
-          emit(snapshot.docs.map(d => ({ ...d.data(), id: d.id } as Player)));
-        },
-        (error) => {
-          console.warn('Players subscription notice:', error.message);
-          reportFirestoreSyncError(error, 'players');
-        }
-      ),
+    query(collection(db, 'players'), limit(500)),
+    (docs) => docs.map(d => ({ ...d.data(), id: d.id } as Player)),
     getPlayers,
     callback
   );
@@ -1449,19 +1492,10 @@ export async function deleteClientWork(id: string): Promise<ClientWorkItem[]> {
 }
 
 export function subscribeClientWorks(callback: (items: ClientWorkItem[]) => void): () => void {
-  return subscribeSharedSnapshot<ClientWorkItem[]>(
+  return subscribeSessionCached<ClientWorkItem[]>(
     KEYS.CLIENT_WORKS,
-    (emit) =>
-      onSnapshot(
-        query(collection(db, 'client_works'), limit(120)),
-        (snapshot) => {
-          emit(snapshot.docs.map(d => ({ ...d.data(), id: d.id } as ClientWorkItem)));
-        },
-        (error) => {
-          console.warn('ClientWorks subscription notice:', error.message);
-          reportFirestoreSyncError(error, 'client_works');
-        }
-      ),
+    query(collection(db, 'client_works'), limit(120)),
+    (docs) => docs.map(d => ({ ...d.data(), id: d.id } as ClientWorkItem)),
     getClientWorks,
     callback
   );
@@ -1538,21 +1572,14 @@ export async function toggleLikeTournamentPhoto(photoId: string): Promise<{ like
 }
 
 export function subscribeTournamentPhotos(callback: (photos: TournamentPhoto[]) => void): () => void {
-  return subscribeSharedSnapshot<TournamentPhoto[]>(
+  return subscribeSessionCached<TournamentPhoto[]>(
     KEYS.TOURNAMENT_PHOTOS,
-    (emit) =>
-      onSnapshot(
-        query(collection(db, 'tournament_photos'), limit(150)),
-        (snapshot) => {
-          const list = snapshot.docs.map(d => ({ ...d.data(), id: d.id } as TournamentPhoto));
-          list.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
-          emit(list);
-        },
-        (error) => {
-          console.warn('TournamentPhotos subscription notice:', error.message);
-          reportFirestoreSyncError(error, 'tournament_photos');
-        }
-      ),
+    query(collection(db, 'tournament_photos'), limit(150)),
+    (docs) => {
+      const list = docs.map(d => ({ ...d.data(), id: d.id } as TournamentPhoto));
+      list.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+      return list;
+    },
     getTournamentPhotos,
     callback
   );
